@@ -12,6 +12,7 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, RwLock};
+use tracing::warn;
 
 use crate::model::{Account, EmailItem, EmailListData};
 
@@ -233,7 +234,12 @@ impl ApiClient {
         query: &[(String, String)],
         body: Option<&Value>,
     ) -> Result<Value, ApiError> {
-        let mut retried = false;
+        // cloud-mail 的登录态存在 KV 里（最多 11 个 token，且 KV 是最终一致）：
+        // 网页端登录 / 桥接重新登录都会让另一方的 token 瞬时失效。
+        // 遇到 401 时：先用原 token 短暂重试（等 KV 传播），仍失败则重新登录并重试，
+        // 共最多 3 轮重新登录。
+        let mut relogins: u32 = 0;
+        let mut same_token_retries: u32 = 0;
         loop {
             let token = self.current_token().await?;
             let url = format!("{}{}", self.base_url, path);
@@ -274,10 +280,34 @@ impl ApiClient {
                 return Ok(env.data);
             }
             let is_auth = env.code == 401 || status == 401;
-            if is_auth && !retried {
-                retried = true;
-                self.relogin(true).await?;
+            if !is_auth {
+                return Err(ApiError::new(env.code, env.message));
+            }
+            // 先用原 token 等 KV 传播后重试（避免频繁重新登录互踢）
+            if same_token_retries < 2 {
+                same_token_retries += 1;
+                tokio::time::sleep(Duration::from_millis(300 * same_token_retries as u64)).await;
                 continue;
+            }
+            if relogins < 3 {
+                relogins += 1;
+                same_token_retries = 0;
+                warn!(
+                    "cloud-mail 登录态失效（401），第 {} 次重新登录后重试 {}",
+                    relogins,
+                    path
+                );
+                match self.relogin(true).await {
+                    Ok(_) => continue,
+                    Err(e) => {
+                        warn!("重新登录失败（第 {} 次）: {}", relogins, e);
+                        tokio::time::sleep(Duration::from_millis(500 * relogins as u64)).await;
+                        if relogins >= 3 {
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                }
             }
             return Err(ApiError::new(env.code, env.message));
         }
