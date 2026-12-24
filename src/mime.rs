@@ -4,6 +4,9 @@
 //! 我们只生成固定结构（multipart/mixed → multipart/alternative → text/plain + text/html，
 //! 以及 base64 附件），因此 BODYSTRUCTURE 直接按构造时的结构生成，保证与 BODY[] 一致。
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use chrono::{DateTime, Utc};
 
 use crate::model::{Addr, EmailItem};
@@ -54,6 +57,9 @@ pub struct Rendered {
     pub bodystructure: String,
     pub internal_date: DateTime<Utc>,
     pub size: usize,
+    /// 各 MIME 分区的字节范围（key 为 IMAP section-part 路径，如 `[1, 2]`）：
+    /// `(MIME 头范围（含结尾空行）, 正文范围)`，供 `BODY[1.2]` / `BODY[1.2.MIME]` 切片。
+    spans: HashMap<Vec<usize>, (Range<usize>, Range<usize>)>,
 }
 
 impl Rendered {
@@ -65,6 +71,18 @@ impl Rendered {
     /// BODY[TEXT]（头部之后的部分）
     pub fn text(&self) -> &[u8] {
         &self.raw[self.header_len..]
+    }
+
+    /// 按 IMAP section-part 路径取 `(MIME 头, 正文)`。
+    /// 非 multipart 消息时 `BODY[1]` 即整封正文；其余路径不存在时返回 `None`。
+    pub fn part(&self, path: &[usize]) -> Option<(&[u8], &[u8])> {
+        if let Some((h, b)) = self.spans.get(path) {
+            return Some((&self.raw[h.clone()], &self.raw[b.clone()]));
+        }
+        if self.spans.is_empty() && path == [1] {
+            return Some((self.header(), self.text()));
+        }
+        None
     }
 }
 
@@ -146,8 +164,15 @@ impl Part {
         }
     }
 
-    /// 只写正文部分（multipart 会展开子 MIME 分片，含各自的头）。
-    fn write_body(&self, out: &mut Vec<u8>) {
+    /// 写正文部分（multipart 会展开子 MIME 分片，含各自的头），同时记录每个分区的字节范围。
+    ///
+    /// 路径编址按 RFC 3501：multipart 的子项顺序编号 1..n，嵌套则继续追加（如 `1.2`）。
+    fn write_body(
+        &self,
+        out: &mut Vec<u8>,
+        path: &mut Vec<usize>,
+        spans: &mut HashMap<Vec<usize>, (Range<usize>, Range<usize>)>,
+    ) {
         match self {
             Part::Text { payload, .. } => out.extend_from_slice(payload),
             Part::Att { payload, .. } => {
@@ -158,13 +183,19 @@ impl Part {
             Part::Multi {
                 boundary, children, ..
             } => {
-                for child in children {
+                for (i, child) in children.iter().enumerate() {
+                    path.push(i + 1);
                     out.extend_from_slice(b"--");
                     out.extend_from_slice(boundary.as_bytes());
                     out.extend_from_slice(b"\r\n");
+                    let h_start = out.len();
                     out.extend_from_slice(child.content_type_header().as_bytes());
                     out.extend_from_slice(b"\r\n\r\n");
-                    child.write_body(out);
+                    let b_start = out.len();
+                    child.write_body(out, path, spans);
+                    let b_end = out.len();
+                    spans.insert(path.clone(), (h_start..b_start, b_start..b_end));
+                    path.pop();
                     out.extend_from_slice(b"\r\n");
                 }
                 out.extend_from_slice(b"--");
@@ -488,7 +519,8 @@ fn build(item: &EmailItem, atts: &[AttSpec], bridge_domain: &str) -> Rendered {
 
     let header_len = headers.len();
     let mut raw = headers.into_bytes();
-    body.write_body(&mut raw);
+    let mut spans: HashMap<Vec<usize>, (Range<usize>, Range<usize>)> = HashMap::new();
+    body.write_body(&mut raw, &mut Vec::new(), &mut spans);
 
     let bodystructure = body.bodystructure();
     // 轻量渲染（未下载附件）时补齐缺失的附件字节，保证 RFC822.SIZE == BODY[] 长度
@@ -501,6 +533,7 @@ fn build(item: &EmailItem, atts: &[AttSpec], bridge_domain: &str) -> Rendered {
         bodystructure,
         internal_date: date,
         size,
+        spans,
     }
 }
 
@@ -650,6 +683,32 @@ mod tests {
         assert!(s.contains("Content-Disposition: attachment; filename=\"report.pdf\""));
         assert!(s.contains("name=\"report.pdf\""));
         assert!(r.bodystructure.contains("(\"FILENAME\" \"report.pdf\")"));
+    }
+
+    #[test]
+    fn body_part_sections() {
+        let att = AttData {
+            filename: "report.txt".into(),
+            mime: "text/plain".into(),
+            data: b"report body\n".to_vec(),
+        };
+        let r = render(&sample_item(), &[att], "mail.example.com");
+        // mixed(alternative(1.1 text, 1.2 html), 2 att)
+        let (_, p11) = r.part(&[1, 1]).unwrap();
+        assert!(String::from_utf8_lossy(p11).contains("plain body"));
+        let (_, p12) = r.part(&[1, 2]).unwrap();
+        assert!(String::from_utf8_lossy(p12).contains("html body"));
+        let (h2, b2) = r.part(&[2]).unwrap();
+        assert!(String::from_utf8_lossy(h2).contains("Content-Disposition: attachment"));
+        assert!(String::from_utf8_lossy(b2).contains("cmVwb3J0IGJvZHkK"));
+        assert!(r.part(&[9]).is_none());
+
+        // 无附件时是 alternative：1 = text/plain，2 = text/html
+        let r2 = render(&sample_item(), &[], "mail.example.com");
+        let (_, p1) = r2.part(&[1]).unwrap();
+        assert!(String::from_utf8_lossy(p1).contains("plain body"));
+        let (_, p2) = r2.part(&[2]).unwrap();
+        assert!(String::from_utf8_lossy(p2).contains("html body"));
     }
 
     #[test]

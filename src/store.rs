@@ -7,7 +7,8 @@
 //! 文件夹（目录）映射由登录模式 `LoginMode` 决定：
 //! - `LoginMode::Multi`（登录名 `user@example.com`）：
 //!   - `INBOX` / `Sent`：全部邮箱聚合（cloud-mail `allReceive=1`）
-//!   - `<邮箱地址>` / `<邮箱地址>/Sent`：单个邮箱（cloud-mail `accountId=<id>` + `allReceive=0`）
+//!   - `<邮箱地址>`：单个邮箱的收件（`accountId=<id>` + `allReceive=0`）
+//!   - `Sent:<邮箱地址>`：单个邮箱的发件
 //! - `LoginMode::Single("user@example.com")`（登录名 `user@example.com*`）：
 //!   - 只暴露该邮箱的 `INBOX` / `Sent`
 
@@ -56,7 +57,7 @@ pub struct FolderKey {
 /// 对客户端可见的 IMAP 文件夹。
 #[derive(Debug, Clone)]
 pub struct Folder {
-    /// IMAP 文件夹名（如 `INBOX`、`admin@example.com`、`admin@example.com/Sent`）
+    /// IMAP 文件夹名（如 `INBOX`、`admin@example.com`、`Sent:admin@example.com`）
     pub name: String,
     pub key: FolderKey,
 }
@@ -241,7 +242,7 @@ impl Store {
                         account_id: None,
                     },
                 });
-                // 每个邮箱一个文件夹（`<地址>` 收件 + `<地址>/Sent` 发件）
+                // 每个邮箱一个收件夹（`<地址>`）和一个发件夹（`Sent:<地址>`）
                 let mut accs = self.accounts();
                 accs.sort_by_key(|a| a.account_id);
                 for a in accs {
@@ -257,7 +258,7 @@ impl Store {
                         },
                     });
                     out.push(Folder {
-                        name: format!("{}/Sent", e),
+                        name: format!("Sent:{}", e),
                         key: FolderKey {
                             kind: MailboxKind::Sent,
                             account_id: Some(a.account_id),

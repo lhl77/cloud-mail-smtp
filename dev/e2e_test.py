@@ -150,12 +150,12 @@ def test_imap_multi():
         b'"INBOX"',
         b'"Sent"',
         b'"admin@example.com"',
-        b'"admin@example.com/Sent"',
+        b'"Sent:admin@example.com"',
         b'"alias@example.com"',
-        b'"alias@example.com/Sent"',
+        b'"Sent:alias@example.com"',
     ]:
         check(name in joined, f"LIST 含文件夹 {name.decode()}")
-    check(b'(\\HasChildren) "/" "admin@example.com"' in joined, "邮箱文件夹带 \\HasChildren")
+    check(b'(\\HasNoChildren) "/" "admin@example.com"' in joined, "邮箱文件夹带 \\HasNoChildren")
     check(b'(\\HasNoChildren) "/" "INBOX"' in joined, "INBOX 带 \\HasNoChildren")
 
     # 各文件夹的邮件数
@@ -164,14 +164,14 @@ def test_imap_multi():
     check(b"READ-WRITE" in s and b"UIDVALIDITY 1" in s, "SELECT 返回 UIDVALIDITY / READ-WRITE")
 
     check(exists_count(select(c, "a5", "admin@example.com")) == 2, "admin@example.com 有 2 封")
-    check(exists_count(select(c, "a6", "admin@example.com/Sent")) == 1, "admin@example.com/Sent 有 1 封")
+    check(exists_count(select(c, "a6", "Sent:admin@example.com")) == 1, "Sent:admin@example.com 有 1 封")
     c.send("a6b UID FETCH 3 (FLAGS)")
     check(
         b"\\Seen" in b"\n".join(c.read_until_tag("a6b")),
         "已发送邮件（cloud-mail 里 unread 默认 0）在 IMAP 中视为 \\Seen",
     )
     check(exists_count(select(c, "a7", "alias@example.com")) == 1, "alias@example.com 有 1 封")
-    check(exists_count(select(c, "a8", "alias@example.com/Sent")) == 0, "alias@example.com/Sent 为 0 封")
+    check(exists_count(select(c, "a8", "Sent:alias@example.com")) == 0, "Sent:alias@example.com 为 0 封")
     c.send('a9 SELECT "nope@example.com"')
     check(b"a9 NO" in c.read_until_tag("a9")[-1], "不存在的文件夹返回 NO")
 
@@ -190,6 +190,17 @@ def test_imap_multi():
     c.send("a13 UID FETCH 2 (BODY.PEEK[])")
     joined = b"\n".join(c.read_until_tag("a13"))
     check(b"report.txt" in joined and b"cmVwb3J0IGJvZHkK" in joined, "附件 BODY[] 正常")
+
+    # 数字 section（客户端常只抓正文分片）
+    c.send("a13a UID FETCH 2 (BODY.PEEK[1.1])")
+    joined = b"\n".join(c.read_until_tag("a13a"))
+    check(b"BODY[1.1]" in joined and b"see attached" in joined, "BODY[1.1] 取到 text/plain 正文")
+    c.send("a13b UID FETCH 2 (BODY.PEEK[2.MIME])")
+    joined = b"\n".join(c.read_until_tag("a13b"))
+    check(b"Content-Disposition: attachment" in joined, "BODY[2.MIME] 取到附件 MIME 头")
+    c.send("a13c UID FETCH 1 (BODY.PEEK[1])")
+    joined = b"\n".join(c.read_until_tag("a13c"))
+    check(b"hi there" in joined, "非 multipart 消息的 BODY[1] 即正文")
 
     c.send("a14 UID FETCH 2 (BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)]<0.1000>)")
     joined = b"\n".join(c.read_until_tag("a14"))

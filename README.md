@@ -199,9 +199,10 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 | 登录名 | 模式 | 文件夹 |
 | --- | --- | --- |
 | `admin@example.com*` | 单邮箱 | `INBOX`、`Sent`（仅该邮箱） |
-| `admin@example.com` | 多邮箱（文件夹） | `INBOX`、`Sent`（全部邮箱聚合）<br>`admin@example.com`、`admin@example.com/Sent`<br>`alias@example.com`、`alias@example.com/Sent` …每个邮箱一组 |
+| `admin@example.com` | 多邮箱（文件夹） | `INBOX`、`Sent`（全部邮箱聚合）<br>`admin@example.com`、`Sent:admin@example.com`<br>`alias@example.com`、`Sent:alias@example.com` …每个邮箱一组 |
 
-- 文件夹名为邮箱地址（分隔符 `/`），每个邮箱下有 `Sent` 子文件夹
+- 收件夹直接以邮箱地址命名；发件夹统一带邮箱后缀（`Sent:<邮箱地址>`），
+  一眼就能看出属于哪个邮箱（单邮箱模式下只有 `Sent`）
 - 单邮箱模式下，`admin@example.com*` 对应的邮箱必须属于该账号，否则登录被拒
 - SMTP 发件时：单邮箱模式强制使用 `*` 前的邮箱（`From` 不一致会被改写成它）；
   多邮箱模式优先用 `From` 对应的邮箱，否则 `DEFAULT_FROM`，再否则第一个邮箱
@@ -225,7 +226,7 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 
 - 用户名：cloud-mail 登录邮箱（如 `admin@example.com`）；末尾加 `*` 则只用该单邮箱
 - 密码：cloud-mail 登录密码
-- 不加 `*` 时，LIST 里会看到 `INBOX` / `Sent`（聚合）以及每个邮箱的 `<地址>` / `<地址>/Sent` 文件夹
+- 不加 `*` 时，LIST 里会看到 `INBOX` / `Sent`（聚合）以及每个邮箱的 `<地址>` / `Sent:<地址>` 文件夹
 
 ---
 
@@ -368,13 +369,14 @@ SUBMISSION_ADDR=:1587
 ### IMAP（`IMAP4rev1`）
 
 - 认证：`LOGIN`、`AUTHENTICATE PLAIN`、`AUTHENTICATE LOGIN`、`STARTTLS`（透传 cloud-mail 账号）
-- 邮箱：多邮箱模式下为 `INBOX` / `Sent`（聚合）+ 每个邮箱的 `<地址>` / `<地址>/Sent`；
+- 邮箱：多邮箱模式下为 `INBOX` / `Sent`（聚合）+ 每个邮箱的 `<地址>` / `Sent:<地址>`；
   单邮箱模式（用户名 `邮箱*`）下只有 `INBOX` / `Sent`
 - 指令：`CAPABILITY` / `NOOP` / `LOGOUT` / `ID` / `ENABLE` / `NAMESPACE` /
   `SELECT` / `EXAMINE` / `STATUS` / `LIST` / `LSUB` / `SUBSCRIBE` / `UNSUBSCRIBE` /
   `CHECK` / `CLOSE` / `EXPUNGE` / `FETCH` / `SEARCH` / `STORE` / `UID` / `IDLE`
 - `FETCH` 数据项：`FLAGS`、`UID`、`INTERNALDATE`、`RFC822.SIZE`、`ENVELOPE`、`BODYSTRUCTURE`、
-  `BODY[]`（含 `HEADER` / `TEXT` / `HEADER.FIELDS` / `HEADER.FIELDS.NOT` / `<offset.count>` / `PEEK`）、
+  `BODY[]`（含 `HEADER` / `TEXT` / `HEADER.FIELDS` / `HEADER.FIELDS.NOT` / `<offset.count>` / `PEEK`），
+  以及数字分区寻址 `BODY[1]` / `BODY[1.2]` / `BODY[1.2.MIME]` / `BODY[1.2.TEXT]` / `BODY[2.HEADER.FIELDS (...)]`（含 `<offset.count>`）、
   `RFC822` / `RFC822.HEADER` / `RFC822.TEXT`，以及 `ALL` / `FAST` / `FULL` 宏
 - `SEARCH` 关键字：`ALL`、`SEEN` / `UNSEEN`、`FLAGGED` / `UNFLAGGED`、`DELETED` / `UNDELETED`、
   `FROM` / `TO` / `CC` / `BCC` / `SUBJECT` / `BODY` / `TEXT` / `HEADER`、

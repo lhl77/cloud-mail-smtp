@@ -3,7 +3,7 @@
 //! 登录透传 cloud-mail 账号：用户名为 cloud-mail 登录邮箱，密码为 cloud-mail 密码。
 //! 邮箱（文件夹）映射：
 //! - `user@example.com`（多邮箱）：`INBOX` / `Sent`（全部邮箱聚合）
-//!   + 每个邮箱 `<邮箱地址>`（收件）/ `<邮箱地址>/Sent`（发件）
+//!   + 每个邮箱 `<邮箱地址>`（收件）/ `Sent:<邮箱地址>`（发件）
 //! - `user@example.com*`（单邮箱）：只暴露该邮箱的 `INBOX` / `Sent`
 //!
 //! 支持的指令：CAPABILITY / NOOP / LOGOUT / ID / LOGIN / AUTHENTICATE / STARTTLS /
@@ -670,7 +670,7 @@ impl Session {
         for f in &folders {
             let name = &f.name;
             if imap_wildcard_match(&pattern, name, '/') || imap_wildcard_match(&upper, name, '/') {
-                // 是否有子文件夹（如 `addr` 下挂 `addr/Sent`）
+                // 当前文件夹命名是扁平的（`<地址>` / `Sent:<地址>`），保留子文件夹判断以兼容嵌套名
                 let prefix = format!("{}/", name);
                 let has_children = folders
                     .iter()
@@ -1251,7 +1251,44 @@ enum Section {
     Text,
     HeaderFields(Vec<String>),
     HeaderFieldsNot(Vec<String>),
+    /// `BODY[1]` / `BODY[1.2]` / `BODY[1.2.MIME]` 之类的数字分区寻址
+    Part { path: Vec<usize>, sub: PartSub },
     Other,
+}
+
+/// 数字分区后的后缀（`BODY[1.1.xxx]` 中的 `xxx`）。
+#[derive(Debug, Clone, PartialEq)]
+enum PartSub {
+    /// 直接取分区正文（`BODY[1.1]`）
+    Data,
+    /// `BODY[1.MIME]`：该分区的 MIME 头
+    Mime,
+    /// `BODY[1.TEXT]`：该分区的正文
+    Text,
+    /// `BODY[1.HEADER]`：该分区的 MIME 头
+    Header,
+    HeaderFields(Vec<String>),
+    HeaderFieldsNot(Vec<String>),
+}
+
+impl PartSub {
+    fn suffix(&self) -> String {
+        match self {
+            PartSub::Data => String::new(),
+            PartSub::Mime => ".MIME".to_string(),
+            PartSub::Text => ".TEXT".to_string(),
+            PartSub::Header => ".HEADER".to_string(),
+            PartSub::HeaderFields(n) => format!(".HEADER.FIELDS ({})", n.join(" ")),
+            PartSub::HeaderFieldsNot(n) => format!(".HEADER.FIELDS.NOT ({})", n.join(" ")),
+        }
+    }
+
+    fn header_only(&self) -> bool {
+        matches!(
+            self,
+            PartSub::Mime | PartSub::Header | PartSub::HeaderFields(_) | PartSub::HeaderFieldsNot(_)
+        )
+    }
 }
 
 impl Section {
@@ -1262,14 +1299,23 @@ impl Section {
             Section::Text => "TEXT".to_string(),
             Section::HeaderFields(n) => format!("HEADER.FIELDS ({})", n.join(" ")),
             Section::HeaderFieldsNot(n) => format!("HEADER.FIELDS.NOT ({})", n.join(" ")),
+            Section::Part { path, sub } => {
+                let p = path
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                format!("{}{}", p, sub.suffix())
+            }
         }
     }
 
     fn is_header_only(&self) -> bool {
-        matches!(
-            self,
-            Section::Header | Section::HeaderFields(_) | Section::HeaderFieldsNot(_)
-        )
+        match self {
+            Section::Header | Section::HeaderFields(_) | Section::HeaderFieldsNot(_) => true,
+            Section::Part { sub, .. } => sub.header_only(),
+            _ => false,
+        }
     }
 }
 
@@ -1397,13 +1443,58 @@ fn parse_section(inner: &str) -> Section {
     if t.eq_ignore_ascii_case("TEXT") {
         return Section::Text;
     }
-    if let Some(rest) = t.strip_prefix("HEADER.FIELDS.NOT") {
+    if let Some(rest) = strip_prefix_nocase(t, "HEADER.FIELDS.NOT") {
         return Section::HeaderFieldsNot(parse_field_list(rest));
     }
-    if let Some(rest) = t.strip_prefix("HEADER.FIELDS") {
+    if let Some(rest) = strip_prefix_nocase(t, "HEADER.FIELDS") {
         return Section::HeaderFields(parse_field_list(rest));
     }
-    Section::Other
+    // 数字路径：`1`、`1.2`、`1.2.MIME`、`2.TEXT`、`1.1.HEADER.FIELDS (FROM)`
+    let mut path: Vec<usize> = Vec::new();
+    let mut rest = t;
+    loop {
+        let end = rest.find('.').unwrap_or(rest.len());
+        let head = &rest[..end];
+        match head.parse::<usize>() {
+            Ok(n) if n > 0 => {
+                path.push(n);
+                if end == rest.len() {
+                    return Section::Part {
+                        path,
+                        sub: PartSub::Data,
+                    };
+                }
+                rest = &rest[end + 1..];
+            }
+            _ => break,
+        }
+    }
+    if path.is_empty() {
+        return Section::Other;
+    }
+    let sub = if rest.eq_ignore_ascii_case("MIME") {
+        PartSub::Mime
+    } else if rest.eq_ignore_ascii_case("TEXT") {
+        PartSub::Text
+    } else if rest.eq_ignore_ascii_case("HEADER") {
+        PartSub::Header
+    } else if let Some(r) = strip_prefix_nocase(rest, "HEADER.FIELDS.NOT") {
+        PartSub::HeaderFieldsNot(parse_field_list(r))
+    } else if let Some(r) = strip_prefix_nocase(rest, "HEADER.FIELDS") {
+        PartSub::HeaderFields(parse_field_list(r))
+    } else {
+        return Section::Other;
+    };
+    Section::Part { path, sub }
+}
+
+/// 忽略大小写去前缀。
+fn strip_prefix_nocase<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
 }
 
 fn parse_field_list(s: &str) -> Vec<String> {
@@ -1420,6 +1511,17 @@ fn section_data<'a>(rendered: &'a mime::Rendered, section: &Section) -> Cow<'a, 
         Section::Text => Cow::Borrowed(rendered.text()),
         Section::HeaderFields(n) => Cow::Owned(mime::filter_headers(rendered.header(), n, false)),
         Section::HeaderFieldsNot(n) => Cow::Owned(mime::filter_headers(rendered.header(), n, true)),
+        Section::Part { path, sub } => match rendered.part(path) {
+            None => Cow::Owned(Vec::new()),
+            Some((hdr, body)) => match sub {
+                PartSub::Data | PartSub::Text => Cow::Borrowed(body),
+                PartSub::Mime | PartSub::Header => Cow::Borrowed(hdr),
+                PartSub::HeaderFields(n) => Cow::Owned(mime::filter_headers(hdr, n, false)),
+                PartSub::HeaderFieldsNot(n) => {
+                    Cow::Owned(mime::filter_headers(hdr, n, true))
+                }
+            },
+        },
         Section::Other => Cow::Owned(Vec::new()),
     }
 }
@@ -1702,6 +1804,34 @@ mod tests {
                 assert_eq!(*partial, Some((0, Some(1000))));
             }
             _ => panic!("expected body"),
+        }
+    }
+
+    #[test]
+    fn parse_fetch_numbered_sections() {
+        let cases = [
+            ("BODY[1]", vec![1usize], PartSub::Data, "1"),
+            ("BODY[1.1]", vec![1, 1], PartSub::Data, "1.1"),
+            ("BODY[1.2]", vec![1, 2], PartSub::Data, "1.2"),
+            ("BODY.PEEK[2.MIME]", vec![2], PartSub::Mime, "2.MIME"),
+            ("BODY[1.TEXT]", vec![1], PartSub::Text, "1.TEXT"),
+        ];
+        for (atom, path, sub, name) in cases {
+            let items = parse_fetch_atom(atom).unwrap();
+            match &items[0] {
+                FetchItem::Body { section, .. } => {
+                    assert_eq!(
+                        section,
+                        &Section::Part {
+                            path: path.clone(),
+                            sub: sub.clone()
+                        },
+                        "{atom}"
+                    );
+                    assert_eq!(section.name(), name, "{atom}");
+                }
+                _ => panic!("expected body for {atom}"),
+            }
         }
     }
 
