@@ -200,7 +200,7 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 
 ## 部署
 
-### systemd
+### systemd 例
 
 `/etc/systemd/system/cloud-mail-smtp.service`：
 
@@ -211,178 +211,16 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-EnvironmentFile=/etc/cloud-mail-smtp/config.env
-ExecStart=/usr/local/bin/cloud-mail-smtp --no-config
+EnvironmentFile=/<PATH>/config.env
+ExecStart=/PATH/cloud-mail-smtp
 Restart=always
 RestartSec=5
-User=cloudmail
+User=root
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target
 ```
-
-```bash
-sudo cp dist/cloud-mail-smtp /usr/local/bin/cloud-mail-smtp
-sudo chmod +x /usr/local/bin/cloud-mail-smtp
-sudo install -d /etc/cloud-mail-smtp
-sudo cp config.env.example /etc/cloud-mail-smtp/config.env && sudo vi /etc/cloud-mail-smtp/config.env
-sudo systemctl daemon-reload && sudo systemctl enable --now cloud-mail-smtp
-```
-
-### Docker
-
-见[上手指南 · 方式二：Docker](#方式二docker)。
-
-### 可选：Fly.io
-
-Fly.io 的 `tls` handler 会在边缘终止 TLS 再以明文转发，因此需要额外开启明文监听（配 `IMAP_PLAIN_ADDR` /
-`SMTP_PLAIN_ADDR` 或 `SUBMISSION_ADDR`），不要在 Fly 上配置 `TLS_CERT` / `TLS_KEY`：
-
-```toml
-# fly.toml 关键片段
-[[services]]
-  internal_port = 1143
-  protocol = "tcp"
-  [[services.ports]]
-    port = 993
-    handlers = ["tls", "proxy_proto"]   # 需按 Fly 文档补齐 proxy_proto 处理
-
-[[services]]
-  internal_port = 1587
-  protocol = "tcp"
-  [[services.ports]]
-    port = 587
-    handlers = ["tls"]
-```
-
-```ini
-IMAP_ADDR=
-SMTP_ADDR=
-IMAP_PLAIN_ADDR=:1143
-SUBMISSION_ADDR=:1587
-```
-
-（Fly 上用 secrets / env 注入配置，启动参数加 `--no-config`，或在镜像里放一份 `config.env`）
-
-### TLS 与 DNS
-
-需要一个覆盖 `imap.你的域名`（及 `smtp.你的域名`）的证书，Let's Encrypt 即可：
-
-```bash
-certbot certonly --standalone -d imap.example.com -d smtp.example.com
-```
-
-```ini
-TLS_CERT=/etc/letsencrypt/live/imap.example.com/fullchain.pem
-TLS_KEY=/etc/letsencrypt/live/imap.example.com/privkey.pem
-```
-
-DNS 配置：
-
-- 新增 `imap.你的域名` / `smtp.你的域名` 的 **A / AAAA 记录**指向运行桥接程序的主机
-- **MX 记录保持 Cloudflare Email Routing 不变**（收信仍由 Worker 的 `email()` 处理器接收）
-
-未配置 `TLS_CERT` / `TLS_KEY` 时所有监听均为明文，仅适合本机或上游已有 TLS 终止代理的场景。
-
-#### 用宝塔面板申请证书
-
-可以。宝塔的「SSL → Let's Encrypt」申请到的就是标准 PEM 证书，直接给桥接用：
-
-1. **先把两个域名解析到服务器**：在 DNS 里把 `imap.你的域名`、`smtp.你的域名` 的 A / AAAA 记录指向运行桥接的主机
-   （不要改 MX 记录，收信仍由 Cloudflare Email Routing 负责）。
-2. **申请证书**（二选一）：
-   - 在宝塔「网站」里建两个站点（如 `imap.example.com`、`smtp.example.com`，不需要 PHP/数据库），
-     分别进「设置 → SSL → Let's Encrypt → 文件验证」申请；
-   - 或者用 DNS 验证（域名接在 Cloudflare 且有 API Token 时最方便）申请**一张多域名/泛域名证书**，
-     把 `imap.example.com` 和 `smtp.example.com` 一起写进证书，这样一个证书就能同时被 993/465/587 使用。
-3. **抄下证书路径**（宝塔默认在站点目录下）：
-
-   ```text
-   /www/server/panel/vhost/cert/imap.example.com/fullchain.pem   → TLS_CERT
-   /www/server/panel/vhost/cert/imap.example.com/privkey.pem     → TLS_KEY
-   ```
-
-   （两个域名各申请了一张证书的话，二选一即可——桥接只加载一张证书；要么就用第 2 步的多域名证书。）
-4. **给配置填上路径**（建议复制到自己的目录，避免宝塔站点变更时路径变化）：
-
-   ```bash
-   sudo install -d -m 750 /etc/cloud-mail-smtp
-   sudo cp /www/server/panel/vhost/cert/imap.example.com/fullchain.pem /etc/cloud-mail-smtp/fullchain.pem
-   sudo cp /www/server/panel/vhost/cert/imap.example.com/privkey.pem   /etc/cloud-mail-smtp/privkey.pem
-   sudo chown -R cloudmail:cloudmail /etc/cloud-mail-smtp
-   sudo chmod 640 /etc/cloud-mail-smtp/privkey.pem
-   ```
-
-   ```ini
-   IMAP_DOMAIN=imap.example.com
-   SMTP_DOMAIN=smtp.example.com
-   TLS_CERT=/etc/cloud-mail-smtp/fullchain.pem
-   TLS_KEY=/etc/cloud-mail-smtp/privkey.pem
-   ```
-
-   注意：运行用户（systemd 的 `User=cloudmail`，或容器用户）必须能读到这两个文件，否则启动时报读取失败；
-   证书的 SAN 需包含客户端实际连接的域名（`imap.*` 和 `smtp.*`，否则客户端会报证书域名不匹配）。
-5. **放行防火墙/安全组**：`993/tcp`、`465/tcp`、`587/tcp`（云服务器安全组 + 宝塔「安全」里都要放行）。
-6. **续期**：宝塔的 Let's Encrypt 会自动续期并覆盖证书文件，但桥接程序在启动时加载证书、**不会热重载**，
-   续期后需要重启：`systemctl restart cloud-mail-smtp`（可在宝塔「计划任务」里加一个续期后执行的 shell，
-   或改用 certbot 的 `--deploy-hook "systemctl restart cloud-mail-smtp"`）。
-
-#### 用 nginx 反代（TLS 终止在 nginx）
-
-也可以让 nginx 的 `stream` 模块做 TLS 终止，桥接只在 `127.0.0.1` 上跑明文，证书完全交给宝塔/nginx 管理
-（续期后 nginx reload 即生效，桥接不用重启）。
-
-桥接配置（不配 `TLS_CERT` / `TLS_KEY`）：
-
-```ini
-IMAP_ADDR=127.0.0.1:1143
-SMTP_ADDR=127.0.0.1:1465
-SUBMISSION_ADDR=
-```
-
-nginx 需要带 `stream` 模块：`nginx -V 2>&1 | grep -o with-stream`。在 `/www/server/nginx/conf/nginx.conf`
-顶层（与 `http { }` 并列，不要写在 `http {}` 里）加：
-
-```nginx
-stream {
-    log_format cmstream '$remote_addr [$time_local] $protocol $status $bytes_sent $bytes_received $session_time "$upstream_addr"';
-    access_log /www/wwwlogs/mail_stream.log cmstream;
-
-    upstream cm_imap { server 127.0.0.1:1143; }
-    upstream cm_smtp { server 127.0.0.1:1465; }
-
-    server {
-        listen 993 ssl;
-        ssl_certificate     /www/server/panel/vhost/cert/mail.lhl.one/fullchain.pem;
-        ssl_certificate_key /www/server/panel/vhost/cert/mail.lhl.one/privkey.pem;
-        proxy_pass cm_imap;
-        proxy_connect_timeout 5s;
-        proxy_timeout 1h;          # IDLE 长连接别被 nginx 掐断
-    }
-
-    server {
-        listen 465 ssl;
-        ssl_certificate     /www/server/panel/vhost/cert/mail.lhl.one/fullchain.pem;
-        ssl_certificate_key /www/server/panel/vhost/cert/mail.lhl.one/privkey.pem;
-        proxy_pass cm_smtp;
-        proxy_connect_timeout 5s;
-        proxy_timeout 1h;
-    }
-}
-```
-
-注意点：
-
-- **只支持隐式 TLS 的端口（993、465）**。587 的 `STARTTLS` 是在 SMTP 会话里升级 TLS 的，nginx `stream`
-  无法在连接中途升级，所以 **587 必须由桥接自己监听**（那就仍需给桥接配 `TLS_CERT` / `TLS_KEY`），
-  或者干脆只用 465 发信（推荐，Thunderbird / Apple Mail / Foxmail 都支持 465 隐式 TLS）。
-- 桥接监听 `127.0.0.1` 明文，**不要再对外暴露 1143/1465**，否则等于明文收发。
-- 证书的 SAN 必须包含客户端实际连接的域名（`imap.*` 与 `smtp.*`，或一张同时含两者的证书）。
-- nginx 看到的来源地址都是 `127.0.0.1`（桥接日志里的客户端 IP 也是它），不影响功能。
-- 宝塔里直接改 `/www/server/nginx/conf/nginx.conf` 属于手工修改，升级 nginx 时需要确认配置仍保留。
-- 如果 nginx 没编 `stream` 模块，不能用这个方案；直接用桥接自己加载证书（前一小节）即可。
-
 ---
 
 ## 不支持的能力
