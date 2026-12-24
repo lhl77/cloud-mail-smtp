@@ -293,6 +293,61 @@ DNS 配置：
    续期后需要重启：`systemctl restart cloud-mail-smtp`（可在宝塔「计划任务」里加一个续期后执行的 shell，
    或改用 certbot 的 `--deploy-hook "systemctl restart cloud-mail-smtp"`）。
 
+### 用 nginx 反代（TLS 终止在 nginx）
+
+也可以让 nginx 的 `stream` 模块做 TLS 终止，桥接只在 `127.0.0.1` 上跑明文，证书完全交给宝塔/nginx 管理
+（续期后 nginx reload 即生效，桥接不用重启）。
+
+桥接配置（不配 `TLS_CERT` / `TLS_KEY`）：
+
+```ini
+IMAP_ADDR=127.0.0.1:1143
+SMTP_ADDR=127.0.0.1:1465
+SUBMISSION_ADDR=
+```
+
+nginx 需要带 `stream` 模块：`nginx -V 2>&1 | grep -o with-stream`。在 `/www/server/nginx/conf/nginx.conf`
+顶层（与 `http { }` 并列，不要写在 `http {}` 里）加：
+
+```nginx
+stream {
+    log_format cmstream '$remote_addr [$time_local] $protocol $status $bytes_sent $bytes_received $session_time "$upstream_addr"';
+    access_log /www/wwwlogs/mail_stream.log cmstream;
+
+    upstream cm_imap { server 127.0.0.1:1143; }
+    upstream cm_smtp { server 127.0.0.1:1465; }
+
+    server {
+        listen 993 ssl;
+        ssl_certificate     /www/server/panel/vhost/cert/mail.lhl.one/fullchain.pem;
+        ssl_certificate_key /www/server/panel/vhost/cert/mail.lhl.one/privkey.pem;
+        proxy_pass cm_imap;
+        proxy_connect_timeout 5s;
+        proxy_timeout 1h;          # IDLE 长连接别被 nginx 掐断
+    }
+
+    server {
+        listen 465 ssl;
+        ssl_certificate     /www/server/panel/vhost/cert/mail.lhl.one/fullchain.pem;
+        ssl_certificate_key /www/server/panel/vhost/cert/mail.lhl.one/privkey.pem;
+        proxy_pass cm_smtp;
+        proxy_connect_timeout 5s;
+        proxy_timeout 1h;
+    }
+}
+```
+
+注意点：
+
+- **只支持隐式 TLS 的端口（993、465）**。587 的 `STARTTLS` 是在 SMTP 会话里升级 TLS 的，nginx `stream`
+  无法在连接中途升级，所以 **587 必须由桥接自己监听**（那就仍需给桥接配 `TLS_CERT` / `TLS_KEY`），
+  或者干脆只用 465 发信（推荐，Thunderbird / Apple Mail / Foxmail 都支持 465 隐式 TLS）。
+- 桥接监听 `127.0.0.1` 明文，**不要再对外暴露 1143/1465**，否则等于明文收发。
+- 证书的 SAN 必须包含客户端实际连接的域名（`imap.*` 与 `smtp.*`，或一张同时含两者的证书）。
+- nginx 看到的来源地址都是 `127.0.0.1`（桥接日志里的客户端 IP 也是它），不影响功能。
+- 宝塔里直接改 `/www/server/nginx/conf/nginx.conf` 属于手工修改，升级 nginx 时需要确认配置仍保留。
+- 如果 nginx 没编 `stream` 模块，不能用这个方案；直接用桥接自己加载证书（前一小节）即可。
+
 ---
 
 ## 部署
