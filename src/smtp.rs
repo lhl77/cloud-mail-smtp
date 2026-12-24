@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use mail_parser::MessageParser;
 use tokio_rustls::TlsAcceptor;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use crate::api::{SendAttachment, SendPayload};
 use crate::net::{null_conn, AsyncStream, Conn};
@@ -236,8 +236,12 @@ impl Session {
 
         match creds {
             Some((u, p)) => match self.do_login(&u, &p).await {
-                Ok(()) => self.send("235 2.7.0 Authentication successful\r\n").await,
+                Ok(()) => {
+                    info!("SMTP 认证成功: {}", u);
+                    self.send("235 2.7.0 Authentication successful\r\n").await
+                }
                 Err(msg) => {
+                    warn!("SMTP 认证失败: {} — {}", u, sanitize_one_line(&msg));
                     self.send(&format!(
                         "535 5.7.8 Authentication credentials invalid: {}\r\n",
                         sanitize_one_line(&msg)
@@ -391,10 +395,22 @@ impl Session {
                         .first()
                         .map(|e| e.email_id.to_string())
                         .unwrap_or_else(|| "-".to_string());
+                    info!(
+                        "SMTP 发信成功: {} -> {}（cloud-mail emailId={}）",
+                        self.mail_from.as_deref().unwrap_or(""),
+                        self.rcpt_to.join(","),
+                        id
+                    );
                     self.send(&format!("250 2.0.0 Ok: queued as {}\r\n", id))
                         .await?;
                 }
                 Err(e) => {
+                    warn!(
+                        "SMTP 发信失败（cloud-mail 接口）: {} -> {} — {}",
+                        self.mail_from.as_deref().unwrap_or(""),
+                        self.rcpt_to.join(","),
+                        sanitize_one_line(&e.message)
+                    );
                     self.send(&format!(
                         "550 5.0.0 Send failed: {}\r\n",
                         sanitize_one_line(&e.message)
@@ -403,6 +419,7 @@ impl Session {
                 }
             },
             Err(msg) => {
+                warn!("SMTP 邮件解析/组包失败: {}", sanitize_one_line(&msg));
                 self.send(&format!("554 5.6.0 {}\r\n", sanitize_one_line(&msg)))
                     .await?;
             }

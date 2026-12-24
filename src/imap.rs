@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_rustls::TlsAcceptor;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use crate::mime;
 use crate::model::EmailItem;
@@ -240,7 +240,14 @@ impl Session {
 
     /// 透传登录 cloud-mail 账号（用户名可带 `*` 后缀表示单邮箱模式）。
     async fn do_login(&mut self, user: &str, pass: &str) -> Result<(), String> {
-        let (store, mode) = self.registry.login(user, pass).await?;
+        let (store, mode) = match self.registry.login(user, pass).await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("IMAP 认证失败: {} — {}", user, sanitize_text(&e));
+                return Err(e);
+            }
+        };
+        info!("IMAP 认证成功: {}", user);
         self.store = Some(store);
         self.mode = mode;
         self.authed = true;
