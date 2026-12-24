@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use tracing::{debug, info, warn};
 
 use crate::api::{ApiClient, ApiError, EmailQuery, SendPayload};
@@ -78,6 +79,51 @@ pub struct Snapshot {
     pub items: Vec<EmailItem>,
     pub total: u64,
     pub uid_validity: u32,
+}
+
+/// 一块日期区间拉取的结果：完整数据或继续二分的两个子区间。
+enum RangeFetch {
+    Items(Vec<EmailItem>),
+    Split((String, String), (String, String)),
+}
+
+/// 日期区间右端点（代表“至今”）。
+const FETCH_MAX_END: &str = "9999-12-31 23:59:59";
+/// 区间内邮件数超过它就继续二分（约 3 页）。
+const RANGE_SPLIT_MIN_ITEMS: u64 = 150;
+/// 并行拉取的最大并发请求数。
+const FETCH_CONCURRENCY: usize = 8;
+
+fn fmt_dt(dt: NaiveDateTime) -> String {
+    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// 把日期闭区间 `[start, end]` 二分（秒级精度）；区间太小时返回 `None`。
+fn split_date_range(start: &str, end: &str) -> Option<((String, String), (String, String))> {
+    let s = NaiveDateTime::parse_from_str(start.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
+    let e = if end == FETCH_MAX_END {
+        Utc::now().naive_utc()
+    } else {
+        NaiveDateTime::parse_from_str(end.trim(), "%Y-%m-%d %H:%M:%S").ok()?
+    };
+    let s_sec = Utc.from_utc_datetime(&s).timestamp();
+    let e_sec = Utc.from_utc_datetime(&e).timestamp();
+    if e_sec - s_sec < 600 {
+        return None;
+    }
+    let mid = s_sec + (e_sec - s_sec) / 2;
+    let mid_dt = DateTime::from_timestamp(mid, 0)?.naive_utc();
+    let right_start = DateTime::from_timestamp(mid + 1, 0)?.naive_utc();
+    Some((
+        (start.to_string(), fmt_dt(mid_dt)),
+        (fmt_dt(right_start), end.to_string()),
+    ))
+}
+
+fn mark_partial(items: &mut [EmailItem]) {
+    for it in items.iter_mut() {
+        it.partial = true;
+    }
 }
 
 /// 一个 cloud-mail 用户的共享状态（同一用户的多个连接复用同一份）。
@@ -288,7 +334,10 @@ impl Store {
     }
 
     /// 取快照（没有则先刷新）。
-    pub async fn ensure_snapshot(&self, key: FolderKey) -> Result<Arc<Snapshot>, ApiError> {
+    pub async fn ensure_snapshot(
+        self: &Arc<Self>,
+        key: FolderKey,
+    ) -> Result<Arc<Snapshot>, ApiError> {
         if let Some(s) = self.snapshot(key) {
             return Ok(s);
         }
@@ -303,7 +352,11 @@ impl Store {
     }
 
     /// 刷新某个文件夹的快照。返回是否有变化（新增/删除/标志变化）。
-    pub async fn refresh_mailbox(&self, key: FolderKey, full: bool) -> Result<bool, ApiError> {
+    pub async fn refresh_mailbox(
+        self: &Arc<Self>,
+        key: FolderKey,
+        full: bool,
+    ) -> Result<bool, ApiError> {
         let _guard = self.refresh_lock.lock().await;
 
         let prev = self.snapshot(key);
@@ -456,8 +509,21 @@ impl Store {
         while set.join_next().await.is_some() {}
     }
 
-    /// 全量拉取某文件夹全部邮件（50 封一页，desc 游标分页，摘要），返回 `(列表, total)`。
-    async fn fetch_all(&self, key: FolderKey) -> Result<(Vec<EmailItem>, u64), ApiError> {
+    /// 全量拉取某文件夹全部邮件（摘要），返回 `(列表, total)`。
+    /// 大文件夹用“日期区间二分 + 并发”拉取（每行只拉自己区间内的页），
+    /// 失败或数量核对不上时自动退回顺序分页。
+    async fn fetch_all(self: &Arc<Self>, key: FolderKey) -> Result<(Vec<EmailItem>, u64), ApiError> {
+        match self.fetch_all_parallel(key).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                warn!("并行分页拉取失败（{}），退回顺序分页", e);
+                self.fetch_all_seq(key).await
+            }
+        }
+    }
+
+    /// 顺序分页（兼容/回退用）。
+    async fn fetch_all_seq(&self, key: FolderKey) -> Result<(Vec<EmailItem>, u64), ApiError> {
         let mut all: Vec<EmailItem> = Vec::new();
         let mut cursor: u64 = 0;
         let mut total: u64 = 0;
@@ -479,6 +545,134 @@ impl Store {
         }
         all.sort_by_key(|i| i.email_id);
         Ok((all, total))
+    }
+
+    /// 日期区间二分 + 并发拉取。
+    async fn fetch_all_parallel(
+        self: &Arc<Self>,
+        key: FolderKey,
+    ) -> Result<(Vec<EmailItem>, u64), ApiError> {
+        // 第一页拿到 total（顺带也能拿到最新 50 封，直接复用）
+        let first = self.api.email_list(&self.query(key, 0, 50, 0)).await?;
+        let total = first.total;
+        let mut items: Vec<EmailItem> = first.list;
+        if total <= items.len() as u64 {
+            mark_partial(&mut items);
+            items.sort_by_key(|i| i.email_id);
+            return Ok((items, total));
+        }
+
+        // 取最旧一封的时间作为区间起点
+        let oldest = self.api.email_list(&self.query(key, 0, 1, 1)).await?;
+        let start_time = oldest
+            .list
+            .first()
+            .map(|e| e.create_time.clone())
+            .filter(|s| !s.trim().is_empty());
+        let start_time = match start_time {
+            Some(s) => s,
+            None => return Err(ApiError::new(500, "无法确定最旧邮件时间")),
+        };
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(FETCH_CONCURRENCY));
+        let mut set: tokio::task::JoinSet<Result<RangeFetch, ApiError>> = tokio::task::JoinSet::new();
+        {
+            let me = self.clone();
+            let sem = sem.clone();
+            let start = start_time.clone();
+            let end = FETCH_MAX_END.to_string();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                me.fetch_range(key, start, end).await
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(RangeFetch::Items(v))) => items.extend(v),
+                Ok(Ok(RangeFetch::Split(left, right))) => {
+                    for (s, e) in [left, right] {
+                        let me = self.clone();
+                        let sem = sem.clone();
+                        set.spawn(async move {
+                            let _permit = sem.acquire_owned().await;
+                            me.fetch_range(key, s, e).await
+                        });
+                    }
+                }
+                Ok(Err(e)) => {
+                    set.abort_all();
+                    return Err(e);
+                }
+                Err(_) => {
+                    set.abort_all();
+                    return Err(ApiError::new(500, "分页任务异常"));
+                }
+            }
+        }
+
+        mark_partial(&mut items);
+        items.sort_by_key(|i| i.email_id);
+        items.dedup_by_key(|i| i.email_id);
+        if items.len() as u64 != total {
+            return Err(ApiError::new(
+                500,
+                format!("并行分页数量不一致（{} / total {}）", items.len(), total),
+            ));
+        }
+        Ok((items, total))
+    }
+
+    /// 拉取指定日期闭区间 `[start, end]` 内的全部邮件；
+    /// 数量超过阈值时返回两个更小的子区间（由调用方继续并发）。
+    async fn fetch_range(
+        self: &Arc<Self>,
+        key: FolderKey,
+        start: String,
+        end: String,
+    ) -> Result<RangeFetch, ApiError> {
+        let mut q = self.query(key, 0, 50, 0);
+        q.start_date = Some(start.clone());
+        q.end_date = Some(end.clone());
+        let first = self.api.email_list(&q).await?;
+        let total = first.total;
+        if total > RANGE_SPLIT_MIN_ITEMS {
+            if let Some((left, right)) = split_date_range(&start, &end) {
+                return Ok(RangeFetch::Split(left, right));
+            }
+        }
+        let mut items = first.list;
+        let mut pages = 1;
+        while (items.len() as u64) < total && pages < 200 {
+            let cursor = items.last().map(|i| i.email_id).unwrap_or(0);
+            if cursor == 0 {
+                break;
+            }
+            let mut q2 = q.clone();
+            q2.email_id = cursor;
+            let resp = self.api.email_list(&q2).await?;
+            let n = resp.list.len();
+            if n == 0 {
+                break;
+            }
+            items.extend(resp.list);
+            pages += 1;
+            if n < 50 {
+                break;
+            }
+        }
+        if items.len() as u64 != total {
+            return Err(ApiError::new(
+                500,
+                format!(
+                    "区间 {} ~ {} 数量不一致（{} / total {}）",
+                    start,
+                    end,
+                    items.len(),
+                    total
+                ),
+            ));
+        }
+        Ok(RangeFetch::Items(items))
     }
 
     // ---------- 标志 ----------
@@ -712,11 +906,47 @@ impl Store {
     }
 
     /// 调用 `/api/email/send` 发信，随后触发已缓存快照的刷新与通知。
+    /// 云端临时故障（5xx / 1102 / 网络错误）时最多重试 2 次；重试前先确认上一次是否其实已成功
+    /// （按「主题 + 收件人 + 发信后新出现的已发送记录」判定），避免重复投递。
     pub async fn send_mail(
         self: &Arc<Self>,
         payload: SendPayload,
     ) -> Result<Vec<EmailItem>, ApiError> {
-        let res = self.api.send(&payload).await?;
+        let before_id = self.latest_sent_id().await.unwrap_or(0);
+        let mut last_err: Option<ApiError> = None;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(600 * attempt as u64)).await;
+                if let Some(found) = self.find_sent_match(&payload, before_id).await {
+                    warn!(
+                        "发信接口上次调用疑似已成功（emailId={}），不重复发送",
+                        found.email_id
+                    );
+                    self.after_send_notify();
+                    return Ok(vec![found]);
+                }
+            }
+            match self.api.send(&payload).await {
+                Ok(res) => {
+                    self.after_send_notify();
+                    return Ok(res);
+                }
+                Err(e) if e.transient() && attempt < 2 => {
+                    warn!(
+                        "发信临时失败（第 {} 次，准备重试）: {}",
+                        attempt + 1,
+                        e
+                    );
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ApiError::new(500, "发信失败")))
+    }
+
+    /// 发信成功后的通知与缓存刷新。
+    fn after_send_notify(self: &Arc<Self>) {
         self.signal();
         let me = self.clone();
         tokio::spawn(async move {
@@ -728,7 +958,56 @@ impl Store {
             }
             me.signal();
         });
-        Ok(res)
+    }
+
+    /// 当前最新的已发送邮件 emailId（用于重试去重基准）；失败返回 None。
+    async fn latest_sent_id(&self) -> Option<u64> {
+        let key = FolderKey {
+            kind: MailboxKind::Sent,
+            account_id: None,
+        };
+        let q = self.query(key, 0, 1, 0);
+        let resp = self.api.email_list(&q).await.ok()?;
+        resp.list.first().map(|e| e.email_id)
+    }
+
+    /// 在 `before_id` 之后新出现的已发送记录里查找与本次发信匹配的那封（用于判断上次是否已成功）。
+    async fn find_sent_match(&self, payload: &SendPayload, before_id: u64) -> Option<EmailItem> {
+        let key = FolderKey {
+            kind: MailboxKind::Sent,
+            account_id: None,
+        };
+        let q = self.query(key, 0, 5, 0);
+        let resp = self.api.email_list(&q).await.ok()?;
+        let now = Utc::now();
+        let want_subject = payload.subject.trim();
+        let tos: Vec<String> = payload
+            .receive_email
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        for e in resp.list.into_iter().take(5) {
+            if e.email_id <= before_id {
+                continue;
+            }
+            if e.subject.trim() != want_subject {
+                continue;
+            }
+            // 最近 10 分钟内
+            if let Some(t) = crate::util::parse_create_time(&e.create_time) {
+                if (now - t).num_seconds() > 600 {
+                    continue;
+                }
+            }
+            let rcpts: Vec<String> = crate::model::parse_addr_json(e.recipient.as_ref())
+                .into_iter()
+                .map(|a| a.address.trim().to_ascii_lowercase())
+                .collect();
+            if tos.iter().any(|t| rcpts.iter().any(|r| r == t)) {
+                return Some(e);
+            }
+        }
+        None
     }
 
     // ---------- 通知 / 轮询 ----------
@@ -801,4 +1080,20 @@ fn snapshot_changed(a: &Snapshot, b: &Snapshot) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_range_split() {
+        let (left, right) =
+            split_date_range("2026-01-01 00:00:00", "2026-12-31 23:59:59").unwrap();
+        assert_eq!(left.0, "2026-01-01 00:00:00");
+        assert_eq!(right.1, "2026-12-31 23:59:59");
+        assert!(left.1 < right.0, "左右区间不能重叠：{} vs {}", left.1, right.0);
+        // 太小的区间不可再分
+        assert!(split_date_range("2026-01-01 00:00:00", "2026-01-01 00:05:00").is_none());
+    }
 }
