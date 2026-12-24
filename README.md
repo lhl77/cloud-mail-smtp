@@ -433,6 +433,9 @@ SUBMISSION_ADDR=:1587
 10. **序号规则**：IMAP 序号按 `emailId` 升序，UID 即 `emailId`，`UIDVALIDITY` 固定为 1。
 11. **已发送副本**：回复/发信时 cloud-mail 会自动记录 `Sent`（`type=1`），客户端无需 `APPEND`。
 12. **Turnstile**：站点开启登录人机验证时，`/api/login` 会要求 `token`，透传登录不可用，需先关闭登录验证。
+13. **大邮箱首次打开较慢**：文件夹的邮件会分页拉入内存（每页 50 封，`full=1`）。实测聚合收件箱 2100+ 封
+    首次 `STATUS`/`SELECT` 约 10 秒（约 40+ 次分页请求），之后命中内存快照；单个邮箱文件夹（`<地址>`）
+    只拉该邮箱的邮件。内存占用随邮件数量增长，超大邮箱建议用单邮箱模式（`邮箱*`）或只选需要的文件夹。
 
 ---
 
@@ -458,7 +461,8 @@ SUBMISSION_ADDR=:1587
 
 - 有 HTML 正文时：`multipart/alternative`（`text/plain` + `text/html`），均使用 quoted-printable
 - 只有 HTML 时：`text/plain` 由 HTML 粗略提取后与 HTML 组成 alternative
-- 有附件时：外层 `multipart/mixed`，附件以 base64 + RFC 2231（`filename*=UTF-8''...`）编码
+- 有附件时：外层 `multipart/mixed`，附件以 base64 编码；非 ASCII 附件名用 RFC 2231
+  （`filename*=UTF-8''...`，不再输出被替换成下划线的 ASCII 回退名），`BODYSTRUCTURE` 里用 UTF-8 literal 输出
 - `BODYSTRUCTURE` 按实际渲染结构生成，保证与 `BODY[]` 一致；`ENVELOPE` 从记录字段拼装
 - `Message-ID` 缺失时合成 `<cloudmail.<emailId>@<BRIDGE_DOMAIN>>`
 - 列表 / 元数据阶段使用**轻量渲染**（不下载附件即可算出 `RFC822.SIZE`、`BODYSTRUCTURE`），
@@ -518,7 +522,7 @@ python3 dev/stdlib_test.py
 `.github/workflows/release.yml` 在推送 `v*` 标签时自动构建并创建 GitHub Release：
 
 ```bash
-git tag v0.4.0
+git tag v0.4.1
 git push origin main --tags
 ```
 

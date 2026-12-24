@@ -91,6 +91,24 @@ enum Part {
 }
 
 impl Part {
+    /// 轻量渲染时没有写出正文的附件字节数（完整渲染时为 0），
+    /// 用于让 RFC822.SIZE 与真实 BODY[] 长度一致。
+    fn missing_bytes(&self) -> usize {
+        match self {
+            Part::Att {
+                payload, payload_len, ..
+            } => {
+                if payload.is_none() {
+                    *payload_len
+                } else {
+                    0
+                }
+            }
+            Part::Multi { children, .. } => children.iter().map(|c| c.missing_bytes()).sum(),
+            _ => 0,
+        }
+    }
+
     fn content_type_header(&self) -> String {
         match self {
             Part::Text { subtype, .. } => {
@@ -106,11 +124,17 @@ impl Part {
                 ..
             } => {
                 let disp = disposition_value(filename);
+                // `name=` 仅在纯 ASCII 时输出，否则用 `name*`（RFC 2231）
+                let name_param = if filename.is_ascii() {
+                    format!("; name=\"{}\"", ascii_filename(filename))
+                } else {
+                    format!("; name*=UTF-8''{}", rfc2231_encode(filename))
+                };
                 format!(
-                    "Content-Type: {}/{}; name=\"{}\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; {}",
+                    "Content-Type: {}/{}{}\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; {}",
                     typ.to_ascii_lowercase(),
                     subtype.to_ascii_lowercase(),
-                    ascii_filename(filename),
+                    name_param,
                     disp
                 )
             }
@@ -173,9 +197,9 @@ impl Part {
                 "(\"{}\" \"{}\" (\"NAME\" {}) NIL NIL \"BASE64\" {} (\"ATTACHMENT\" (\"FILENAME\" {})) NIL NIL)",
                 typ.to_ascii_uppercase(),
                 subtype.to_ascii_uppercase(),
-                imap_quoted(&ascii_filename(filename)),
+                bs_param(filename),
                 payload_len,
-                imap_quoted(&ascii_filename(filename)),
+                bs_param(filename),
             ),
             Part::Multi {
                 subtype,
@@ -198,17 +222,23 @@ impl Part {
     }
 }
 
-/// `filename="a"; filename*=UTF-8''...` 参数。
-fn disposition_value(filename: &str) -> String {
-    let needs_ext = filename.chars().any(|c| !c.is_ascii());
-    if needs_ext {
-        format!(
-            "filename=\"{}\"; filename*=UTF-8''{}",
-            ascii_filename(filename),
-            rfc2231_encode(filename)
-        )
+/// BODYSTRUCTURE 里的字符串参数：纯 ASCII 用 quoted-string；
+/// 含非 ASCII 时用 literal（UTF-8 字节）——quoted-string 不允许 8 位字节。
+fn bs_param(value: &str) -> String {
+    if value.is_ascii() {
+        imap_quoted(value)
     } else {
+        format!("{{{}}}\r\n{}", value.len(), value)
+    }
+}
+
+/// `filename"a"` 或 `filename*=UTF-8''...` 参数（非 ASCII 时只给 RFC 2231 形式，
+/// 避免客户端优先采用被替换成下划线的 ASCII 回退名）。
+fn disposition_value(filename: &str) -> String {
+    if filename.is_ascii() {
         format!("filename=\"{}\"", ascii_filename(filename))
+    } else {
+        format!("filename*=UTF-8''{}", rfc2231_encode(filename))
     }
 }
 
@@ -461,7 +491,8 @@ fn build(item: &EmailItem, atts: &[AttSpec], bridge_domain: &str) -> Rendered {
     body.write_body(&mut raw);
 
     let bodystructure = body.bodystructure();
-    let size = raw.len();
+    // 轻量渲染（未下载附件）时补齐缺失的附件字节，保证 RFC822.SIZE == BODY[] 长度
+    let size = raw.len() + body.missing_bytes();
 
     Rendered {
         raw,
@@ -580,10 +611,45 @@ mod tests {
         let r = render(&sample_item(), &[att], "mail.example.com");
         let s = String::from_utf8_lossy(&r.raw);
         assert!(s.contains("Content-Type: multipart/mixed; boundary=\"=_cm_42_mix\""));
-        assert!(s.contains("Content-Disposition: attachment; filename=\"__.txt\"; filename*=UTF-8''%E8%AF%B4%E6%98%8E.txt"));
+        assert!(s.contains("Content-Disposition: attachment; filename*=UTF-8''%E8%AF%B4%E6%98%8E.txt"));
+        assert!(!s.contains("filename=\"__"));
         assert!(s.contains("Content-Transfer-Encoding: base64"));
         assert!(r.bodystructure.contains("\"MIXED\""));
-        assert!(r.bodystructure.contains("(\"ATTACHMENT\" (\"FILENAME\""));
+        // 非 ASCII 文件名在 BODYSTRUCTURE 中用 literal（UTF-8 字节数）
+        assert!(r.bodystructure.contains("(\"ATTACHMENT\" (\"FILENAME\" {10}\r\n说明.txt))"));
+    }
+
+    #[test]
+    fn meta_size_matches_full_render_with_attachment() {
+        let data = b"hello attachment".to_vec();
+        let meta = AttMeta {
+            filename: "a.txt".into(),
+            mime: "text/plain".into(),
+            size: data.len(),
+        };
+        let rmeta = render_meta(&sample_item(), &[meta], "mail.example.com");
+        let full = AttData {
+            filename: "a.txt".into(),
+            mime: "text/plain".into(),
+            data,
+        };
+        let rfull = render(&sample_item(), &[full], "mail.example.com");
+        assert_eq!(rmeta.size, rfull.raw.len());
+        assert_eq!(rmeta.bodystructure, rfull.bodystructure);
+    }
+
+    #[test]
+    fn ascii_attachment_keeps_plain_filename() {
+        let att = AttData {
+            filename: "report.pdf".into(),
+            mime: "application/pdf".into(),
+            data: b"x".to_vec(),
+        };
+        let r = render(&sample_item(), &[att], "mail.example.com");
+        let s = String::from_utf8_lossy(&r.raw);
+        assert!(s.contains("Content-Disposition: attachment; filename=\"report.pdf\""));
+        assert!(s.contains("name=\"report.pdf\""));
+        assert!(r.bodystructure.contains("(\"FILENAME\" \"report.pdf\")"));
     }
 
     #[test]

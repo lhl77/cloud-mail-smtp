@@ -1,38 +1,47 @@
 //! cloud-mail 接口返回的数据结构（与 `mail-worker/src/entity/*.js` 字段保持一致）。
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::util::{normalize_msgid, parse_create_time};
+
+/// 反序列化时把 `null` 当默认值（cloud-mail 部分字段（如 `text`、`content`、`message`）可能为 null）。
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
 
 /// 附件表（attachments）行。
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttRow {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub att_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub email_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub user_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub account_id: i64,
     /// R2 对象 key，例如 `attachments/xxxx.txt`
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub filename: String,
     #[serde(default)]
     pub mime_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub size: i64,
     /// 0 普通附件，1 正文内嵌
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "null_as_default")]
     pub att_type: i32,
     #[serde(default)]
     pub content_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub status: i32,
 }
 
@@ -41,27 +50,27 @@ pub struct AttRow {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmailItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub email_id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub send_email: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub to_email: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub to_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub account_id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub user_id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub subject: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub content: String,
     /// 收件人列表（仅发件记录有值），JSON 字符串
     #[serde(default)]
@@ -72,41 +81,41 @@ pub struct EmailItem {
     /// 密送，JSON 字符串
     #[serde(default)]
     pub bcc: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub message_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub in_reply_to: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub relation: String,
     /// 0 收件，1 发件
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "null_as_default")]
     pub kind: i32,
     /// 0 收件中，1 已发送，2 已送达，3 退信，4 投诉，5 延迟，6 保存中，7 无人收件，8 失败
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub status: i32,
     #[serde(default)]
     pub message: Option<String>,
     /// 0 未读，1 已读
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub unread: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_del: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_star: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub create_time: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub att_list: Vec<AttRow>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub list_text: String,
 }
 
 /// 地址项（`recipient`/`cc`/`bcc` JSON 中的元素）。
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Addr {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub address: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
 }
 
@@ -115,17 +124,19 @@ pub struct Addr {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub account_id: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub email: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub user_id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub all_receive: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub sort: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub is_del: i32,
 }
 
@@ -133,9 +144,9 @@ pub struct Account {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmailListData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub list: Vec<EmailItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub total: u64,
 }
 
@@ -244,6 +255,33 @@ impl EmailItem {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn null_fields_become_default() {
+        // 真实 cloud-mail 数据里 text / message / content 等字段可能为 null
+        let v = json!({
+            "emailId": 5,
+            "sendEmail": null,
+            "name": null,
+            "subject": null,
+            "text": null,
+            "content": null,
+            "message": null,
+            "messageId": null,
+            "inReplyTo": null,
+            "relation": null,
+            "createTime": null,
+            "unread": null,
+            "isStar": null,
+            "attList": null,
+            "resendEmailId": null,
+            "starId": null,
+        });
+        let it: EmailItem = serde_json::from_value(v).expect("null 字段不应导致反序列化失败");
+        assert_eq!(it.email_id, 5);
+        assert!(it.text.is_empty() && it.content.is_empty() && it.subject.is_empty());
+        assert!(it.att_list.is_empty());
+    }
 
     #[test]
     fn parse_email_item_from_api_json() {
