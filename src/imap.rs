@@ -379,8 +379,15 @@ impl Session {
                 self.send(&format!("* CAPABILITY {}\r\n", caps)).await?;
                 self.ok(tag, "CAPABILITY completed").await?;
             }
-            "NOOP" => self.ok(tag, "NOOP completed").await?,
-            "CHECK" => self.ok(tag, "CHECK completed").await?,
+            "NOOP" => {
+                // 客户端主动同步（部分客户端的「刷新/获取新邮件」）：立即拉取最新邮件
+                self.sync_selected().await?;
+                self.ok(tag, "NOOP completed").await?;
+            }
+            "CHECK" => {
+                self.sync_selected().await?;
+                self.ok(tag, "CHECK completed").await?;
+            }
             "LOGOUT" => {
                 self.send("* BYE cloud-mail-smtp logging out\r\n").await?;
                 self.ok(tag, "LOGOUT completed").await?;
@@ -573,6 +580,32 @@ impl Session {
 
     // ---------- SELECT / STATUS / LIST ----------
 
+    /// 客户端主动同步时拉取当前选中文件夹的最新邮件，并在仅追加新邮件时推送 `* N EXISTS`。
+    /// （节流 5 秒，失败不报错；删除/重排不在这里改序号，等下次 SELECT。）
+    async fn sync_selected(&mut self) -> io::Result<()> {
+        if !self.authed {
+            return Ok(());
+        }
+        let key = match &self.selected {
+            Some(f) => f.key,
+            None => return Ok(()),
+        };
+        let store = self.st().clone();
+        if !store.sync_on_demand(key).await {
+            return Ok(());
+        }
+        if let Some(snap) = store.snapshot(key) {
+            let ids: Vec<u64> = snap.items.iter().map(|i| i.email_id).collect();
+            // 只在原有序号前缀不变（纯追加新邮件）时更新，避免序号错位
+            if ids.len() > self.known.len() && ids[..self.known.len()] == self.known[..] {
+                self.known = ids;
+                self.send(&format!("* {} EXISTS\r\n", self.known.len()))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn cmd_select(&mut self, tag: &str, readonly: bool, args: &[Tok]) -> io::Result<()> {
         let name = match args.first().and_then(|t| t.string()) {
             Some(n) => n,
@@ -583,6 +616,8 @@ impl Session {
             Some(f) => f,
             None => return self.no(tag, "Mailbox does not exist").await,
         };
+        // 客户端 SELECT 也算一次同步：先抄一下最新邮件（节流 5 秒；无快照时交给 ensure_snapshot 全量拉）
+        store.sync_on_demand(folder.key).await;
         let snap = match store.ensure_snapshot(folder.key).await {
             Ok(s) => s,
             Err(e) => return self.no(tag, &format!("Cannot open mailbox: {}", e)).await,
@@ -629,6 +664,8 @@ impl Session {
                 .collect(),
             _ => Vec::new(),
         };
+        // 客户端 STATUS 也是同步：先抄一下最新邮件（节流 5 秒）
+        store.sync_on_demand(folder.key).await;
         let snap = match store.ensure_snapshot(folder.key).await {
             Ok(s) => s,
             Err(e) => return self.no(tag, &format!("Cannot open mailbox: {}", e)).await,

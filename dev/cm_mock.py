@@ -178,9 +178,17 @@ class Handler(BaseHTTPRequestHandler):
                     out.append(item)
                 return self._json(ok({"list": out, "total": total}))
             if u.path == "/api/email/latest":
+                # 与真实 emailService.latest 一致：只收件、按 accountId/allReceive 过滤，
+                # 降序 limit 50（无 count）。
                 cursor = int(q.get("emailId", "0") or 0)
-                rows = [public_email(e) for e in STATE["emails"] if e["type"] == 0 and e["emailId"] > cursor]
-                rows.sort(key=lambda e: e["emailId"])
+                all_receive = q.get("allReceive", "1") == "1"
+                account_id = int(q.get("accountId", "0") or 0)
+                rows = [
+                    public_email(e) for e in STATE["emails"]
+                    if e["type"] == 0 and e["emailId"] > cursor
+                    and (all_receive or e["accountId"] == account_id)
+                ]
+                rows.sort(key=lambda e: e["emailId"], reverse=True)
                 return self._json(ok(rows[:50]))
         self._json({"code": 404, "message": "not found", "data": None})
 

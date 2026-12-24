@@ -153,6 +153,8 @@ pub struct Store {
     notify: tokio::sync::watch::Sender<u64>,
     refresh_lock: tokio::sync::Mutex<()>,
     r2_domain: RwLock<Option<String>>,
+    /// 客户端主动同步（NOOP/CHECK/SELECT/STATUS）的节流：同一文件夹 5 秒内最多拉一次
+    sync_throttle: Mutex<HashMap<FolderKey, std::time::Instant>>,
 }
 
 impl Store {
@@ -173,6 +175,7 @@ impl Store {
             notify,
             refresh_lock: tokio::sync::Mutex::new(()),
             r2_domain: RwLock::new(r2_domain),
+            sync_throttle: Mutex::new(HashMap::new()),
         })
     }
 
@@ -495,6 +498,44 @@ impl Store {
         });
         self.snapshots.write().unwrap().insert(key, new_snap);
         Ok(true)
+    }
+
+    /// 客户端主动「同步」时（NOOP / CHECK / SELECT / STATUS）按需拉取最新邮件。
+    ///
+    /// 收件箱走 `GET /api/email/latest` 增量（无 count 扫表）；其它文件夹（Sent）
+    /// 走 `email/list` 最新一页。同一文件夹 5 秒内最多触发一次（避免客户端刷 STATUS
+    /// 时打爆云端）；失败只记日志、不阻塞命令。返回是否有变化。
+    pub async fn sync_on_demand(self: &Arc<Self>, key: FolderKey) -> bool {
+        // 还没快照：交给 ensure_snapshot 做首次全量拉取
+        if self.snapshot(key).is_none() {
+            return false;
+        }
+        {
+            let mut g = self.sync_throttle.lock().unwrap();
+            if let Some(t) = g.get(&key) {
+                if t.elapsed() < Duration::from_secs(5) {
+                    return false;
+                }
+            }
+            g.insert(key, std::time::Instant::now());
+        }
+        let res = if key.kind == MailboxKind::Inbox {
+            self.refresh_inbox_latest(key).await
+        } else {
+            self.refresh_mailbox(key, false).await
+        };
+        match res {
+            Ok(changed) => {
+                if changed {
+                    self.signal();
+                }
+                changed
+            }
+            Err(e) => {
+                warn!("客户端同步 {} 失败: {}", key.kind.name(), e);
+                false
+            }
+        }
     }
 
     /// 构造列表查询（默认摘要 `full=0`，大幅降低云端 CPU 与响应体大小）。

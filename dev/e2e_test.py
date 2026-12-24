@@ -565,6 +565,31 @@ def test_poll_latest():
     c.close()
 
 
+def test_sync_on_demand():
+    print("== 客户端同步（SELECT/STATUS/NOOP 立即拉取最新） ==")
+    c, ok, _ = imap_login(tag="s1")
+    check(ok, "主动同步：登录")
+    before = exists_count(select(c, "s2", "INBOX"))
+    time.sleep(5.3)  # 越过 5 秒节流窗口
+    req = urllib.request.Request(
+        MOCK + "/__push",
+        data=json.dumps({"subject": "sync on demand"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req) as r:
+        r.read()
+    c.send("s3 NOOP")
+    lines = c.read_until_tag("s3")
+    check(b"s3 OK" in lines[-1], "NOOP 正常返回")
+    # 不等轮询周期，同步命令后立刻 SELECT 应已包含新邮件
+    after = exists_count(select(c, "s4", "INBOX"))
+    check(after == before + 1, f"同步命令后立即看到新邮件（{before} → {after}）")
+    c.send("s9 LOGOUT")
+    c.read_until_tag("s9")
+    c.close()
+
+
 def test_tls():
     print("== TLS / STARTTLS ==")
     c = LineConn("127.0.0.1", IMAP_TLS_PORT, implicit_tls=True)
@@ -638,6 +663,7 @@ if __name__ == "__main__":
         test_single_and_smtp()
         test_idle()
         test_poll_latest()
+        test_sync_on_demand()
     print()
     if FAILED:
         print(f"失败 {len(FAILED)} 项:")

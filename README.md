@@ -529,7 +529,11 @@ SUBMISSION_ADDR=:1587
     - **单封补齐限定日期区间**：按需取 `full=1`（`RFC822.SIZE`/`BODYSTRUCTURE`/正文）时，
       附上该邮件的 `startDate=endDate=createTime`，把 `count(*)` 从全文件夹缩到同一秒（实测 20 封 `RFC822.SIZE` 仅 0.65 秒）；
     - **发信相关查询限定最近 1 小时**（`latest_sent_id` / 去重匹配）；
-    - `BODYSTRUCTURE`/`RFC822.SIZE`/正文仍会按需 `full=1`（需要附件元信息/正文才能准确），但有缓存且已很便宜。
+    - `BODYSTRUCTURE`/`RFC822.SIZE`/正文仍会按需 `full=1`（需要附件元信息/正文才能准确），但有缓存且已很便宜；
+    - **客户端主动同步立即拉取最新**：客户端的 `NOOP` / `CHECK` / `SELECT` / `EXAMINE` / `STATUS`
+      会当场触发一次增量同步（收件箱走 `/email/latest`，其它文件夹拉最新一页；同一文件夹 5 秒内最多一次）；
+      `NOOP`/`CHECK` 若发现纯新增邮件还会推 `* N EXISTS`。实测真实环境 `NOOP` 约 0.1 秒（无新邮件则空响应）；
+      删除/序号重排不在此处理，仍由定期核对与每日全量负责。
 
     > 如果**连网页端登录**也报 `code=500: Failed query: …`，那是 cloud-mail 服务端 D1 数据库本身的问题
     > （常见于 D1 日配额用尽/数据库故障，免费版每天 500 万行读 / 10 万行写）。请到 Cloudflare 后台
@@ -549,6 +553,7 @@ SUBMISSION_ADDR=:1587
 | 登录（IMAP/SMTP 透传） | `POST /api/login`（用户名 = cloud-mail 邮箱；`邮箱*` 仅桥接层去掉 `*`） |
 | 邮箱账号列表 | `GET /api/account/list` |
 | `SELECT` / `STATUS` / `FETCH` / 轮询 | `GET /api/email/list`（`type`、`timeSort`、`emailId` 游标、`size≤50`；列表/轮询用 `full=0` 摘要，`FETCH` 渲染时按 id 用 `full=1` 单条补齐；聚合文件夹 `allReceive=1`，单邮箱文件夹 `accountId=<id>&allReceive=0`） |
+| 客户端同步（`NOOP` / `CHECK` / `SELECT` / `STATUS`） | 收件：`GET /api/email/latest` 增量（无 `count` 扫描）；发件：`GET /api/email/list` 最新一页；同一文件夹 5 秒内最多一次 |
 | 标记已读 / `STORE +FLAGS (\Seen)` | `PUT /api/email/read` |
 | 星标 `\Flagged` | `POST /api/star/add`、`DELETE /api/star/cancel` |
 | `EXPUNGE` / `CLOSE` | `DELETE /api/email/delete` |
