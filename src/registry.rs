@@ -5,20 +5,18 @@
 //! 完成校验并换取 JWT，不再使用独立的桥接账号密码。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::info;
 
 use crate::api;
 use crate::config::Config;
-use crate::store::{LocalFlags, LoginMode, Store};
+use crate::store::{LoginMode, Store};
 
 pub struct Registry {
     cfg: Config,
     http: reqwest::Client,
-    /// 所有用户共享的本地标志（按全局唯一的 emailId 索引）
-    local: Arc<Mutex<LocalFlags>>,
     /// key：小写登录邮箱
     users: RwLock<HashMap<String, Arc<Store>>>,
     login_lock: AsyncMutex<()>,
@@ -26,11 +24,9 @@ pub struct Registry {
 
 impl Registry {
     pub fn new(cfg: Config) -> Arc<Self> {
-        let local = LocalFlags::load(&cfg.state_file);
         Arc::new(Registry {
             cfg,
             http: api::build_http_client(),
-            local: Arc::new(Mutex::new(local)),
             users: RwLock::new(HashMap::new()),
             login_lock: AsyncMutex::new(()),
         })
@@ -112,7 +108,7 @@ impl Registry {
             .await
             .map_err(|e| e.message)?;
 
-        let store = Store::new(self.cfg.clone(), &email, password, self.local.clone());
+        let store = Store::new(self.cfg.clone(), &email, password);
         store.api.set_token(token).await;
         store.init().await.map_err(|e| e.to_string())?;
 

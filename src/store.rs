@@ -1,5 +1,8 @@
 //! 状态层：一个 cloud-mail 用户（登录账号）的邮箱账号、邮件快照缓存、
-//! 轮询同步、本地标志（未读覆盖 / 星标 / 删除）与渲染缓存。
+//! 轮询同步、会话内 `\Deleted` 标记与渲染缓存。
+//!
+//! 桥接不保存任何本地状态：所有标志以 cloud-mail 为准（已读、星标），
+//! `\Deleted` 仅在当前进程内存中记录，`EXPUNGE` 时立即调 cloud-mail 删除。
 //!
 //! 文件夹（目录）映射由登录模式 `LoginMode` 决定：
 //! - `LoginMode::Multi`（登录名 `user@example.com`）：
@@ -9,11 +12,9 @@
 //!   - 只暴露该邮箱的 `INBOX` / `Sent`
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::api::{ApiClient, ApiError, EmailQuery, SendPayload};
@@ -78,62 +79,14 @@ pub struct Snapshot {
     pub uid_validity: u32,
 }
 
-/// 本地标志（cloud-mail 没有“标记未读”接口，只能本地覆盖）。
-/// 多个用户的 Store 共享同一份（按全局唯一的 emailId 索引），由 Registry 统一持有。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LocalFlags {
-    /// 本地强制未读的 emailId（Web 端已读但 IMAP 端标记为未读）
-    #[serde(default)]
-    unread: HashSet<u64>,
-    #[serde(default)]
-    answered: HashSet<u64>,
-    /// `\Deleted` 标记（仅内存，不落盘）
-    #[serde(skip)]
-    deleted: HashSet<u64>,
-}
-
-impl LocalFlags {
-    pub fn load(path: &Path) -> LocalFlags {
-        if path.as_os_str().is_empty() {
-            return LocalFlags::default();
-        }
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice::<LocalFlags>(&bytes).unwrap_or_default(),
-            Err(_) => LocalFlags::default(),
-        }
-    }
-
-    fn save(&self, cfg: &Config) {
-        if cfg.state_file.as_os_str().is_empty() {
-            return;
-        }
-        #[derive(Serialize)]
-        struct Persist<'a> {
-            unread: &'a HashSet<u64>,
-            answered: &'a HashSet<u64>,
-        }
-        let data = Persist {
-            unread: &self.unread,
-            answered: &self.answered,
-        };
-        match serde_json::to_vec_pretty(&data) {
-            Ok(bytes) => {
-                if let Err(e) = std::fs::write(&cfg.state_file, bytes) {
-                    warn!("写入状态文件 {} 失败: {}", cfg.state_file.display(), e);
-                }
-            }
-            Err(e) => warn!("序列化状态失败: {}", e),
-        }
-    }
-}
-
 /// 一个 cloud-mail 用户的共享状态（同一用户的多个连接复用同一份）。
 pub struct Store {
     pub cfg: Config,
     pub api: Arc<ApiClient>,
     accounts: RwLock<Vec<Account>>,
     snapshots: RwLock<HashMap<FolderKey, Arc<Snapshot>>>,
-    local: Arc<Mutex<LocalFlags>>,
+    /// 会话内的 `\Deleted` 标记（不落盘，重启即失效）
+    deleted: Mutex<HashSet<u64>>,
     /// 完整渲染缓存（含附件内容，用于 FETCH BODY[]）
     rendered: Mutex<HashMap<u64, Arc<Rendered>>>,
     /// 轻量渲染缓存（不含附件内容，用于 ENVELOPE/BODYSTRUCTURE/RFC822.SIZE）
@@ -145,12 +98,7 @@ pub struct Store {
 
 impl Store {
     /// 创建用户的共享状态。`token` 由调用方通过 `/api/login` 拿到后用 `api.set_token()` 写入。
-    pub fn new(
-        cfg: Config,
-        email: &str,
-        password: &str,
-        local: Arc<Mutex<LocalFlags>>,
-    ) -> Arc<Self> {
+    pub fn new(cfg: Config, email: &str, password: &str) -> Arc<Self> {
         let api = ApiClient::new(&cfg.base_url, email, password);
         let r2_domain = cfg.r2_domain.clone();
         let (notify, _rx) = tokio::sync::watch::channel(0u64);
@@ -159,7 +107,7 @@ impl Store {
             api,
             accounts: RwLock::new(Vec::new()),
             snapshots: RwLock::new(HashMap::new()),
-            local,
+            deleted: Mutex::new(HashSet::new()),
             rendered: Mutex::new(HashMap::new()),
             meta: Mutex::new(HashMap::new()),
             notify,
@@ -461,76 +409,41 @@ impl Store {
 
     /// 是否已被当前进程标记为 `\Deleted`（尚未 EXPUNGE）。
     pub fn is_deleted(&self, id: u64) -> bool {
-        self.local.lock().unwrap().deleted.contains(&id)
+        self.deleted.lock().unwrap().contains(&id)
     }
 
     /// 是否已读。
     /// 注意：cloud-mail 写入已发送邮件（type=1）时未设置 unread，走列默认值 0（未读），
-    /// 这里对客户端统一按已读处理；本地“强制未读”优先。
+    /// 这里对客户端统一按已读处理。
     pub fn is_seen(&self, item: &EmailItem) -> bool {
-        let l = self.local.lock().unwrap();
-        if l.unread.contains(&item.email_id) {
-            return false;
-        }
         item.kind == 1 || item.unread == 1
     }
 
-    /// 计算 IMAP FLAGS。
+    /// 计算 IMAP FLAGS。只包含 cloud-mail 真实能表达的状态：
+    /// `\Seen`（unread）与 `\Flagged`（星标），加上会话内的 `\Deleted`。
     pub fn flags_for(&self, item: &EmailItem) -> Vec<String> {
-        let l = self.local.lock().unwrap();
         let mut f = Vec::new();
-        let seen = !l.unread.contains(&item.email_id) && (item.kind == 1 || item.unread == 1);
-        if seen {
+        if self.is_seen(item) {
             f.push("\\Seen".to_string());
         }
         if item.is_star == 1 {
             f.push("\\Flagged".to_string());
         }
-        if l.deleted.contains(&item.email_id) {
+        if self.is_deleted(item.email_id) {
             f.push("\\Deleted".to_string());
-        }
-        if l.answered.contains(&item.email_id) {
-            f.push("\\Answered".to_string());
         }
         f
     }
 
-    /// 标记已读 / 未读。已读走 `/api/email/read`；未读仅本地覆盖。
-    pub async fn set_seen(self: &Arc<Self>, ids: &[u64], seen: bool) -> Result<(), ApiError> {
-        if seen {
-            self.api.mark_read(ids).await?;
-        }
-        {
-            let mut l = self.local.lock().unwrap();
-            for id in ids {
-                if seen {
-                    l.unread.remove(id);
-                } else {
-                    l.unread.insert(*id);
-                }
-            }
-            l.save(&self.cfg);
-        }
+    /// 标记已读（`/api/email/read`）。cloud-mail 没有“标记未读”接口，
+    /// 调用方负责在收到清除 `\Seen` 的请求时直接回 NO。
+    pub async fn set_seen(self: &Arc<Self>, ids: &[u64]) -> Result<(), ApiError> {
+        self.api.mark_read(ids).await?;
         for id in ids {
-            self.patch_item_any(*id, |it| it.unread = if seen { 1 } else { 0 });
+            self.patch_item_any(*id, |it| it.unread = 1);
         }
         self.signal();
         Ok(())
-    }
-
-    pub async fn set_answered(self: &Arc<Self>, ids: &[u64], answered: bool) {
-        {
-            let mut l = self.local.lock().unwrap();
-            for id in ids {
-                if answered {
-                    l.answered.insert(*id);
-                } else {
-                    l.answered.remove(id);
-                }
-            }
-            l.save(&self.cfg);
-        }
-        self.signal();
     }
 
     pub async fn set_flagged(self: &Arc<Self>, id: u64, flagged: bool) -> Result<(), ApiError> {
@@ -545,15 +458,16 @@ impl Store {
     }
 
     pub fn set_deleted(&self, ids: &[u64], deleted: bool) {
-        let mut l = self.local.lock().unwrap();
-        for id in ids {
-            if deleted {
-                l.deleted.insert(*id);
-            } else {
-                l.deleted.remove(id);
+        {
+            let mut d = self.deleted.lock().unwrap();
+            for id in ids {
+                if deleted {
+                    d.insert(*id);
+                } else {
+                    d.remove(id);
+                }
             }
         }
-        drop(l);
         self.signal();
     }
 
@@ -564,9 +478,9 @@ impl Store {
         }
         let set: HashSet<u64> = ids.iter().copied().collect();
         {
-            let mut l = self.local.lock().unwrap();
+            let mut d = self.deleted.lock().unwrap();
             for id in ids {
-                l.deleted.remove(id);
+                d.remove(id);
             }
         }
         let mut map = self.snapshots.write().unwrap();

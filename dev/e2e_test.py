@@ -215,6 +215,18 @@ def test_imap_multi():
     joined = b"\n".join(c.read_until_tag("a19"))
     check(b"\\Seen" in joined and b"\\Flagged" in joined, "FLAGS 含 \\Seen \\Flagged")
 
+    # cloud-mail 不具备的能力：标记未读 / \Answered 直接回 NO
+    c.send("a19a UID STORE 2 -FLAGS (\\Seen)")
+    check(b"a19a NO" in c.read_until_tag("a19a")[-1], "清除 \\Seen 被拒绝")
+    c.send("a19b UID STORE 2 +FLAGS (\\Answered)")
+    check(b"a19b NO" in c.read_until_tag("a19b")[-1], "\\Answered 被拒绝")
+    c.send("a19c UID FETCH 2 (FLAGS)")
+    joined = b"\n".join(c.read_until_tag("a19c"))
+    check(
+        b"\\Seen" in joined and b"\\Flagged" in joined and b"\\Answered" not in joined,
+        "被拒绝的 STORE 未改变 FLAGS",
+    )
+
     # 删除 + EXPUNGE（删除别名邮箱的邮件 4，验证跨文件夹同步）
     c.send("a20 UID STORE 4 +FLAGS (\\Deleted)")
     check(b"\\Deleted" in b"\n".join(c.read_until_tag("a20")), "标记 \\Deleted")

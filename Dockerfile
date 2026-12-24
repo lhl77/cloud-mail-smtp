@@ -26,10 +26,9 @@ COPY --from=builder /src/target/release/cloud-mail-smtp /usr/local/bin/cloud-mai
 ENV IMAP_ADDR=:993 \
     SMTP_ADDR=:465 \
     SUBMISSION_ADDR=:587 \
-    STATE_FILE=/data/cloud-mail-smtp-state.json \
     RUST_LOG=info
 
-VOLUME ["/data", "/certs"]
+VOLUME ["/certs"]
 EXPOSE 993 465 587
 
 ENTRYPOINT ["/usr/local/bin/cloud-mail-smtp"]

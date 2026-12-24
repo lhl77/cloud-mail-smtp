@@ -3,7 +3,6 @@
 //! 注意：IMAP/SMTP 的登录账号密码不再由配置指定，而是透传 cloud-mail 账号的邮箱与密码。
 
 use std::env;
-use std::path::PathBuf;
 use std::time::Duration;
 
 /// TLS 证书与私钥（PEM 文件路径）。
@@ -35,8 +34,6 @@ pub struct Config {
     pub submission_addr: Option<String>,
     /// 轮询间隔
     pub poll_interval: Duration,
-    /// 本地状态文件（记录本地未读覆盖等）
-    pub state_file: PathBuf,
     /// 最大邮件大小（字节）
     pub max_message_size: usize,
     /// 可选：附件直链域名（不填则从 /api/setting/websiteConfig 读取 r2Domain）
@@ -128,10 +125,6 @@ impl Config {
             None => Duration::from_secs(30),
         };
 
-        let state_file = env_opt("STATE_FILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("cloud-mail-smtp-state.json"));
-
         let max_message_size = env_opt("MAX_MESSAGE_SIZE")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(25 * 1024 * 1024);
@@ -147,7 +140,6 @@ impl Config {
             smtp_plain_addr,
             submission_addr,
             poll_interval,
-            state_file,
             max_message_size,
             r2_domain: env_opt("R2_DOMAIN"),
         })
@@ -168,7 +160,6 @@ impl Config {
             smtp_plain_addr: None,
             submission_addr: None,
             poll_interval: Duration::from_secs(30),
-            state_file: PathBuf::from(""),
             max_message_size: 25 * 1024 * 1024,
             r2_domain: None,
         }

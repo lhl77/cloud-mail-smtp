@@ -8,7 +8,7 @@
 - **下载即用**：单文件静态二进制（musl），无运行时依赖；同包附带 `config.env.example`
 - **协议完整**：IMAP4rev1（`FETCH` / `SEARCH` / `STORE` / `EXPUNGE` / `IDLE`）+ SMTP（465 隐式 TLS、587 STARTTLS）
 - **不绕过 cloud-mail 限制**：发信走 `/api/email/send`，复用权限、发件次数、站内 / Cloudflare Email Sending / Resend 渠道
-- **无本地数据库**：实时翻译为 cloud-mail HTTP 接口，仅内存快照 + 少量本地状态文件
+- **完全无状态**：实时翻译为 cloud-mail HTTP 接口，不写任何本地文件 / 数据库，仅内存快照
 
 ## 目录
 
@@ -20,6 +20,7 @@
 - [TLS 与 DNS](#tls-与-dns)
 - [部署](#部署)
 - [支持的功能](#支持的功能)
+- [不支持的能力](#不支持的能力)
 - [限制与注意事项](#限制与注意事项)
 - [与 cloud-mail 接口的映射](#与-cloud-mail-接口的映射)
 - [开发与发布](#开发与发布)
@@ -42,7 +43,7 @@
 每个平台同时提供**裸二进制**（如 `cloud-mail-smtp-v<版本>-x86_64-linux-musl`），可直接下载运行。
 
 ```bash
-VERSION=0.1.0
+VERSION=0.3.0
 TARGET=x86_64-linux-musl
 BASE=https://github.com/<owner>/cloud-mail-smtp/releases/download/v$VERSION
 
@@ -71,7 +72,6 @@ docker build -t cloud-mail-smtp:local .
 docker run -d --name cloud-mail-smtp --restart unless-stopped \
   --env-file config.env \
   -v /etc/letsencrypt:/certs:ro \
-  -v cloud-mail-smtp-data:/data \
   -p 993:993 -p 465:465 -p 587:587 \
   cloud-mail-smtp:local
 ```
@@ -100,9 +100,10 @@ Cloudflare Workers 不能监听公网 TCP 端口（`cloudflare:sockets` 的 `con
 Spectrum / Workers 付费方案，且 Pro/Business 的 Spectrum 不终止 TLS），因此协议翻译交给部署在你自己的机器
 （或免费 VPS / 树莓派）上的这个桥接程序完成。
 
-程序不做本地存储与队列：每个 IMAP/SMTP 操作实时翻译为 cloud-mail 的 HTTP 接口
+程序**完全无状态**：不做本地存储，不写任何状态文件，不需要挂载持久化卷（重启即丢的只有会话内
+`\Deleted` 标记）。每个 IMAP/SMTP 操作实时翻译为 cloud-mail 的 HTTP 接口
 （接口文档：<https://docs.skymail.ink/api/api-doc>，字段以 cloud-mail 源码 `mail-worker/src/api/*.js` 为准），
-只在内存中缓存邮件快照，并把 cloud-mail 无法表达的少量状态（如“标记未读”、`\Answered`）写入本地状态文件。
+只在内存中缓存邮件快照。
 
 ---
 
@@ -137,7 +138,6 @@ cloud-mail-smtp [-c, --config <FILE>] [-V, --version] [-h, --help]
 | `IMAP_PLAIN_ADDR` / `SMTP_PLAIN_ADDR` |  | 额外的明文监听（带 STARTTLS 能力），用于 Fly.io / 反代等场景 |
 | `TLS_CERT` / `TLS_KEY` |  | PEM 证书与私钥路径；不填则所有监听为明文 |
 | `POLL_INTERVAL` |  | 轮询 cloud-mail 新邮件的间隔，默认 `30s`（内部最小 5s） |
-| `STATE_FILE` |  | 本地状态文件，默认 `./cloud-mail-smtp-state.json` |
 | `MAX_MESSAGE_SIZE` |  | 单封邮件上限，默认 25MB |
 | `R2_DOMAIN` |  | 附件直链域名；不填自动读取 `/api/setting/websiteConfig` 的 `r2Domain` |
 | `RUST_LOG` |  | 日志级别，默认 `info` |
@@ -240,15 +240,13 @@ Restart=always
 RestartSec=5
 User=cloudmail
 AmbientCapabilities=CAP_NET_BIND_SERVICE
-StateDirectory=cloud-mail-smtp
-Environment=STATE_FILE=/var/lib/cloud-mail-smtp/state.json
 
 [Install]
 WantedBy=multi-user.target
 ```
 
 ```bash
-sudo cp dist/cloud-mail-smtp-v0.1.0-x86_64-linux-musl /usr/local/bin/cloud-mail-smtp
+sudo cp dist/cloud-mail-smtp-v0.3.0-x86_64-linux-musl /usr/local/bin/cloud-mail-smtp
 sudo chmod +x /usr/local/bin/cloud-mail-smtp
 sudo install -d /etc/cloud-mail-smtp
 sudo cp config.env.example /etc/cloud-mail-smtp/config.env && sudo vi /etc/cloud-mail-smtp/config.env
@@ -303,11 +301,12 @@ SUBMISSION_ADDR=:1587
 - `FETCH` 数据项：`FLAGS`、`UID`、`INTERNALDATE`、`RFC822.SIZE`、`ENVELOPE`、`BODYSTRUCTURE`、
   `BODY[]`（含 `HEADER` / `TEXT` / `HEADER.FIELDS` / `HEADER.FIELDS.NOT` / `<offset.count>` / `PEEK`）、
   `RFC822` / `RFC822.HEADER` / `RFC822.TEXT`，以及 `ALL` / `FAST` / `FULL` 宏
-- `SEARCH` 关键字：`ALL`、`SEEN` / `UNSEEN`、`FLAGGED` / `UNFLAGGED`、`ANSWERED` / `UNANSWERED`、
-  `DELETED` / `UNDELETED`、`DRAFT` / `UNDRAFT`、`FROM` / `TO` / `CC` / `BCC` / `SUBJECT` / `BODY` / `TEXT` / `HEADER`、
+- `SEARCH` 关键字：`ALL`、`SEEN` / `UNSEEN`、`FLAGGED` / `UNFLAGGED`、`DELETED` / `UNDELETED`、
+  `FROM` / `TO` / `CC` / `BCC` / `SUBJECT` / `BODY` / `TEXT` / `HEADER`、
   `LARGER` / `SMALLER`、`BEFORE` / `ON` / `SINCE`（含 `SENT*` 同义词）、`UID`、序列号集合、`NOT`、`OR`、括号分组
+  （`ANSWERED` / `DRAFT` 类关键字始终无匹配，见下方“不支持的能力”）
 - `IDLE`：轮询发现新邮件、其他连接改标志、发信成功后立即推送 `EXISTS` / `EXPUNGE` / `FETCH (FLAGS)`
-- 不支持：文件夹操作（`CREATE` / `DELETE` / `RENAME` / `COPY` / `MOVE` / `APPEND`）、`CONDSTORE` / `QRESYNC`
+- `SELECT` 声明的 `FLAGS` / `PERMANENTFLAGS` 仅有 `\Seen` `\Flagged` `\Deleted`
 
 ### SMTP
 
@@ -322,22 +321,39 @@ SUBMISSION_ADDR=:1587
 
 ---
 
+## 不支持的能力
+
+以下能力 cloud-mail 后端本身没有，桥接**不假装支持**（不做本地抵销、不落盘），对应指令直接失败：
+
+| 能力 | 对应操作 | 实际行为 |
+| --- | --- | --- |
+| 标记未读（清除 `\Seen`） | `STORE -FLAGS (\Seen)`、`STORE FLAGS (...)` 不含 `\Seen` | 返回 `NO [UNSUPPORTED] cloud-mail cannot mark messages unread` |
+| `\Answered`（已回复） | `STORE +FLAGS (\Answered)`、`STORE FLAGS (... \Answered ...)` | 返回 `NO [UNSUPPORTED] cloud-mail does not support \Answered`；`SEARCH ANSWERED` 始终无匹配 |
+| 草稿 | `\Draft`、`Drafts` 文件夹、`APPEND` | 无 `\Draft` 标志；`APPEND` 返回 `NO`；客户端只能退回本地草稿 |
+| 自定义标签 / 关键词 | `STORE +FLAGS ($label)` | 忽略（不保存、不回显） |
+| 文件夹操作 | `CREATE` / `DELETE` / `RENAME` / `COPY` / `MOVE` | 返回 `NO`；文件夹是 cloud-mail 邮箱账号的虚拟视图 |
+| 回收站 / 恢复 | `Trash` 文件夹、恢复已删邮件 | 无 `Trash` 视图；`EXPUNGE` 即调 `DELETE /api/email/delete`（软删或管理员开启“同步删除”后永久删） |
+| `\Recent` | `SELECT` / `STATUS` 的 `RECENT` | 恒为 `0` |
+| `CONDSTORE` / `QRESYNC` | — | 不支持 |
+
+---
+
 ## 限制与注意事项
 
 1. **文件夹是虚拟的**：文件夹对应 cloud-mail 的邮箱（账号）视图，没有新建 / 删除 / 重命名 / 移动 / `APPEND`；
    服务端也没有草稿箱，客户端“保存到草稿 / 移动到文件夹”会失败（通常退回本地草稿）。
 2. **不是真正的推送**：靠 `POLL_INTERVAL`（默认 30s）轮询 `GET /api/email/list`；变化会通过 `IDLE` 立即推给客户端。
-3. **未读状态**：cloud-mail 只有“标记已读”（`PUT /api/email/read`），没有“标记未读”。清除 `\Seen` 只在本地生效
-   （记在 `STATE_FILE`），Web 端仍显示已读。已发送邮件（`type=1`）在 cloud-mail 里 `unread` 默认为 0，
-   桥接在 IMAP 侧统一按已读（`\Seen`）呈现。
+3. **未读状态**：cloud-mail 只有“标记已读”（`PUT /api/email/read`），没有“标记未读”——桥接也不保留本地未读
+   状态，清除 `\Seen` 直接返回 `NO`（见 [不支持的能力](#不支持的能力)）。已发送邮件（`type=1`）在 cloud-mail 里
+   `unread` 默认为 0，桥接在 IMAP 侧统一按已读（`\Seen`）呈现。
 4. **星标**：映射到 `/api/star/add`、`/api/star/cancel`，与 Web 端一致。
 5. **删除是服务端删除**：`EXPUNGE` 调用 `DELETE /api/email/delete`。cloud-mail 默认软删（`isDel`）；若管理员开启
    “同步删除”，则是**永久删除**，Web 端也无法恢复。
 6. **发件人改写**：单邮箱模式固定用 `邮箱*` 的邮箱；多邮箱模式按 `From` → `DEFAULT_FROM` → 第一个邮箱回退。
    cloud-mail 会拒绝他人身份发信（`sendEmailNotCurUser`），无法绕过。
 7. **附件**：单封最多 10 个（cloud-mail 的 `attLimit`），超出时 SMTP 返回 `554`；内嵌图片（`cid:`）按普通附件呈现。
-8. **多用户**：同一进程可服务多个 cloud-mail 账号，按登录邮箱分别缓存各自的状态（登录透传）；
-   状态文件按全局唯一的 `emailId` 记录，多人共享一份 `STATE_FILE`。
+8. **多用户**：同一进程可服务多个 cloud-mail 账号，按登录邮箱分别缓存各自的状态（登录透传）。
+   桥接**不写任何状态文件**，重启后重新从 cloud-mail 拉取；未 `EXPUNGE` 的 `\Deleted` 标记随之丢弃。
 9. **轮询范围**：只轮询已被 `SELECT` / `STATUS` 打开过的文件夹，避免多邮箱时产生大量无谓请求。
 10. **序号规则**：IMAP 序号按 `emailId` 升序，UID 即 `emailId`，`UIDVALIDITY` 固定为 1。
 11. **已发送副本**：回复/发信时 cloud-mail 会自动记录 `Sent`（`type=1`），客户端无需 `APPEND`。
@@ -391,7 +407,7 @@ src/
   config.rs    环境变量配置
   api.rs       cloud-mail HTTP 客户端（JWT 自动登录/刷新、接口封装）
   model.rs     cloud-mail 返回的数据结构（email / account / att）
-  store.rs     账号、邮件快照、轮询、本地标志、渲染缓存、发信
+  store.rs     账号、邮件快照、轮询、会话内 \Deleted、渲染缓存、发信
   mime.rs      把邮件记录渲染为 RFC 5322 / MIME，构造 ENVELOPE / BODYSTRUCTURE
   imap.rs      IMAP4rev1 服务端（词法分析、指令分发、IDLE）
   smtp.rs      SMTP 服务端（AUTH、DATA 解析、发信）
@@ -412,7 +428,7 @@ python3 dev/cm_mock.py 8899 &
 env CLOUD_MAIL_BASE_URL=http://127.0.0.1:8899 \
     BRIDGE_DOMAIN=mail.example.com \
     IMAP_ADDR=:1143 SMTP_ADDR= SUBMISSION_ADDR=:1250 \
-    POLL_INTERVAL=5s STATE_FILE=/tmp/cm-smtp-state.json \
+    POLL_INTERVAL=5s \
     ./target/debug/cloud-mail-smtp &
 
 # 3) 以 mock 账号 admin@example.com / secret 登录：IMAP 全流程、多邮箱文件夹、单邮箱、SMTP、IDLE
@@ -427,7 +443,7 @@ python3 dev/stdlib_test.py
 `.github/workflows/release.yml` 在推送 `v*` 标签时自动构建并创建 GitHub Release：
 
 ```bash
-git tag v0.1.0
+git tag v0.3.0
 git push origin main --tags
 ```
 

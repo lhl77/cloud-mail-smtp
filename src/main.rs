@@ -1,8 +1,8 @@
 //! cloud-mail-smtp：让 Thunderbird / Foxmail / Apple Mail 等邮件客户端通过 IMAP / SMTP
 //! 使用部署在 Cloudflare Workers 上的 cloud-mail。
 //!
-//! 程序不做本地存储与队列：每个 IMAP/SMTP 请求都实时翻译为 cloud-mail 的 HTTP 接口，
-//! 只在内存里缓存邮件快照，并把“本地标记未读”之类的少量状态保存到状态文件。
+//! 程序完全无状态：每个 IMAP/SMTP 请求都实时翻译为 cloud-mail 的 HTTP 接口，
+//! 只在内存里缓存邮件快照（不写任何本地文件；会话内 `\Deleted` 重启即失效）。
 
 mod api;
 mod config;

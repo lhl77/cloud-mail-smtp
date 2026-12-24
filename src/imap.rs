@@ -10,8 +10,8 @@
 //! SELECT / EXAMINE / STATUS / LIST / LSUB / SUBSCRIBE / UNSUBSCRIBE / CHECK /
 //! CLOSE / EXPUNGE / FETCH / SEARCH / STORE / UID / IDLE / NAMESPACE / ENABLE。
 //!
-//! 不支持：文件夹操作（CREATE/DELETE/RENAME/COPY/MOVE/APPEND）、CONDSTORE、QRESYNC。
-//! cloud-mail 没有“标记未读”接口，未读状态由本地状态文件覆盖模拟。
+//! 不支持（不本地抵销、不落盘，指令直接失败）：文件夹操作（CREATE/DELETE/RENAME/COPY/MOVE/APPEND）、
+//! 清除 `\Seen`（cloud-mail 无“标记未读”接口）、`\Answered`、草稿、自定义关键词、CONDSTORE / QRESYNC。
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -593,8 +593,8 @@ impl Session {
              * 0 RECENT\r\n\
              * OK [UIDVALIDITY {}] UIDs valid\r\n\
              * OK [UIDNEXT {}] Predicted next UID\r\n\
-             * FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n\
-             * OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\*)] Limited\r\n\
+             * FLAGS (\\Seen \\Flagged \\Deleted)\r\n\
+             * OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] Flags permitted\r\n\
              {} OK [{}] {} completed\r\n",
             self.known.len(),
             uidvalidity,
@@ -830,7 +830,7 @@ impl Session {
                 Err(_) => continue,
             };
             if mark_seen {
-                let _ = store.set_seen(&[uid], true).await;
+                let _ = store.set_seen(&[uid]).await;
             }
             let rendered = if need_full {
                 store.render(&item).await
@@ -953,6 +953,25 @@ impl Session {
             _ => return self.bad(tag, "Missing flags").await,
         }
 
+        // cloud-mail 不具备的状态直接拒绝，不假装成功：
+        // 1) 无“标记未读”（不能清除 \Seen）；2) 无“已回复”（不支持 \Answered）。
+        if requested.iter().any(|f| f == "\\ANSWERED") {
+            return self
+                .no(tag, "[UNSUPPORTED] cloud-mail does not support \\Answered")
+                .await;
+        }
+        let has_seen = requested.iter().any(|f| f == "\\SEEN");
+        let clears_seen = match op.as_str() {
+            "-FLAGS" => has_seen,
+            "FLAGS" => !has_seen,
+            _ => false,
+        };
+        if clears_seen {
+            return self
+                .no(tag, "[UNSUPPORTED] cloud-mail cannot mark messages unread")
+                .await;
+        }
+
         let entries = match self.resolve_set(&set, uid_mode) {
             Some(e) => e,
             None => return self.bad(tag, "Invalid sequence set").await,
@@ -978,31 +997,24 @@ impl Session {
             let cur_seen = has_flag(&cur, "\\Seen");
             let cur_flagged = has_flag(&cur, "\\Flagged");
             let cur_deleted = store.is_deleted(uid);
-            let cur_answered = has_flag(&cur, "\\Answered");
 
-            let (new_seen, new_flagged, new_deleted, new_answered) = match op.as_str() {
-                "FLAGS" => (
-                    want("\\SEEN"),
-                    want("\\FLAGGED"),
-                    want("\\DELETED"),
-                    want("\\ANSWERED"),
-                ),
+            let (new_seen, new_flagged, new_deleted) = match op.as_str() {
+                "FLAGS" => (want("\\SEEN"), want("\\FLAGGED"), want("\\DELETED")),
                 "+FLAGS" => (
                     cur_seen || want("\\SEEN"),
                     cur_flagged || want("\\FLAGGED"),
                     cur_deleted || want("\\DELETED"),
-                    cur_answered || want("\\ANSWERED"),
                 ),
                 _ => (
                     cur_seen && !want("\\SEEN"),
                     cur_flagged && !want("\\FLAGGED"),
                     cur_deleted && !want("\\DELETED"),
-                    cur_answered && !want("\\ANSWERED"),
                 ),
             };
 
-            if new_seen != cur_seen {
-                let _ = store.set_seen(&[uid], new_seen).await;
+            // 清空 \Seen 的路径已在上面拒绝，这里只会是“标记已读”
+            if new_seen && !cur_seen {
+                let _ = store.set_seen(&[uid]).await;
             }
             if new_flagged != cur_flagged {
                 let _ = store.set_flagged(uid, new_flagged).await;
@@ -1010,10 +1022,8 @@ impl Session {
             if new_deleted != cur_deleted {
                 store.set_deleted(&[uid], new_deleted);
             }
-            if new_answered != cur_answered {
-                store.set_answered(&[uid], new_answered).await;
-            }
 
+            // 关键词（自定义标签）cloud-mail 无法保存，同样忽略不回报
             let mut flags: Vec<String> = Vec::new();
             if new_seen {
                 flags.push("\\Seen".to_string());
@@ -1023,15 +1033,6 @@ impl Session {
             }
             if new_deleted {
                 flags.push("\\Deleted".to_string());
-            }
-            if new_answered {
-                flags.push("\\Answered".to_string());
-            }
-            // 如果客户端还设置了关键词，原样回显（不持久化）
-            for r in &requested {
-                if !r.starts_with('\\') && !flags.iter().any(|f| f.eq_ignore_ascii_case(r)) {
-                    flags.push(r.clone());
-                }
             }
             self.known_flags.insert(uid, flags.clone());
             if !silent {
