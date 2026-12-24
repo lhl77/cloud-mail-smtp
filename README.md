@@ -12,27 +12,6 @@
 [![MIT License][license-shield]][license-url]
 [![Release][release-shield]][release-url]
 
-<!-- PROJECT HEADER -->
-
-<br />
-
-<p align="center">
-  <h3 align="center">cloud-mail-smtp</h3>
-  <p align="center">
-    cloud-mail 的 IMAP / SMTP 桥接：单文件、无状态、下载即用
-    <br />
-    <a href="https://github.com/lhl77/cloud-mail-smtp#上手指南"><strong>探索本项目的文档 »</strong></a>
-    <br />
-    <br />
-    <a href="https://github.com/lhl77/cloud-mail-smtp/releases">查看 Releases</a>
-    ·
-    <a href="https://github.com/lhl77/cloud-mail-smtp/issues">报告 Bug</a>
-    ·
-    <a href="https://github.com/lhl77/cloud-mail-smtp/issues">提出新特性</a>
-  </p>
-</p>
-
-本篇 README.md 面向开发者（部署者 / 使用者 / 贡献者）。只想赶快用起来的话，直接跳到 [上手指南](#上手指南)。
 
 ## 目录
 
@@ -95,46 +74,17 @@
 
 - **账号透传**：客户端直接用 cloud-mail 账号邮箱 + 密码登录，不再单独设置桥接账号
 - **单邮箱 / 多邮箱文件夹**：用户名 `user@example.com*` 只登录该单个邮箱；`user@example.com` 则按“文件夹”展示账号下的全部邮箱
-- **下载即用**：单文件静态二进制（musl），无运行时依赖；同包附带 `config.env.example`
+- **下载即用**：单文件静态二进制（musl），无运行时依赖；同包附带 `config.env.example`配置文件
 - **协议完整**：IMAP4rev1（`FETCH` / `SEARCH` / `STORE` / `EXPUNGE` / `IDLE`）+ SMTP（465 隐式 TLS、587 STARTTLS）
 - **不绕过 cloud-mail 限制**：发信走 `/api/email/send`，复用权限、发件次数、站内 / Cloudflare Email Sending / Resend 渠道
-- **完全无状态**：实时翻译为 cloud-mail HTTP 接口，不写任何本地文件 / 数据库，仅内存快照
 
 ### 安装步骤
 
 #### 方式一：下载 Release 二进制（推荐）
 
-从 GitHub Releases 下载对应平台的压缩包，解压后得到 `cloud-mail-smtp` 和 `config.env.example`：
-
-| 平台 | Release 资产 | 说明 |
-| --- | --- | --- |
-| Linux x86_64 | `cloud-mail-smtp-x86_64-unknown-linux-musl.tar.gz` | 静态链接，任意 x86_64 Linux 直接运行 |
-| Linux arm64 | `cloud-mail-smtp-aarch64-unknown-linux-musl.tar.gz` | 静态链接，树莓派 / ARM VPS |
-| macOS arm64 | `cloud-mail-smtp-aarch64-apple-darwin.tar.gz` | Apple Silicon |
-| 通用 | `config.env.example`、`SHA256SUMS` | 配置模板与全部资产的 SHA-256 校验和 |
-
-每个平台同时提供**裸二进制**（如 `cloud-mail-smtp-x86_64-unknown-linux-musl`），可直接下载运行。
-压缩包内的可执行文件名称统一为 `cloud-mail-smtp`。
-
-```bash
-# 资产名不带版本号，版本由 Release 标签体现
-TARGET=x86_64-unknown-linux-musl
-BASE=https://github.com/lhl77/cloud-mail-smtp/releases/latest/download
-
-curl -LO $BASE/cloud-mail-smtp-$TARGET.tar.gz
-tar -xzf cloud-mail-smtp-$TARGET.tar.gz     # 解压出 cloud-mail-smtp 与 config.env.example
-chmod +x cloud-mail-smtp
-
-cp config.env.example config.env
-vi config.env     # 一般只需填 CLOUD_MAIL_BASE_URL；登录用 cloud-mail 账号，无需在此配置
-
-./cloud-mail-smtp   # 自动读取同目录下的 config.env
-```
+从 GitHub Releases 下载压缩包，解压后得到 `cloud-mail-smtp` 和 `config.env.example`：
 
 > 校验：`curl -LO $BASE/SHA256SUMS && sha256sum -c SHA256SUMS --ignore-missing`
-
-本机用 `scripts/build-dist.sh` 构建的产物在 `dist/`（不入 git，与 Release 同名同结构）：
-`cloud-mail-smtp`（裸二进制）、`cloud-mail-smtp.tar.gz`、`config.env.example`、`SHA256SUMS`。
 
 #### 方式二：Docker
 
@@ -251,65 +201,8 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 | `admin@example.com*` | 单邮箱 | `INBOX`、`Sent`（仅该邮箱） |
 | `admin@example.com` | 多邮箱（文件夹） | `INBOX`、`Sent`（全部邮箱聚合）<br>`admin@example.com`、`Sent:admin@example.com`<br>`alias@example.com`、`Sent:alias@example.com` …每个邮箱一组 |
 
-- 收件夹直接以邮箱地址命名；发件夹统一带邮箱后缀（`Sent:<邮箱地址>`），
-  一眼就能看出属于哪个邮箱（单邮箱模式下只有 `Sent`）
-- **`INBOX` / `Sent` 是“全部邮箱”的汇总视图**：同一封邮件会同时出现在 `INBOX` 与它所属的
-  `<邮箱地址>` 文件夹里（以及 `Sent` 与 `Sent:<邮箱地址>`），**UID 相同**（都等于 cloud-mail 的
-  `emailId`），不是两份数据、也不会冲突；在任意一处标记已读 / 星标 / 删除，另一处看到的状态同步变化。
-  只想看单个邮箱时直接选对应文件夹即可
-- 单邮箱模式下，`admin@example.com*` 对应的邮箱必须属于该账号，否则登录被拒
-- SMTP 发件时：单邮箱模式强制使用 `*` 前的邮箱（`From` 不一致会被改写成它）；
-  多邮箱模式优先用 `From` 对应的邮箱，否则 `DEFAULT_FROM`，再否则第一个邮箱
-- 同一账号的多个连接共享一份状态缓存（一个轮询器）；登录只在首次（或密码变更）时调用 `/api/login`，
-  不会因为客户端重连就把 Web 端登录 token 挤出（cloud-mail 每用户最多 10 个 token）
-
 > 注意：若 cloud-mail 后台开启了「登录人机验证（Turnstile）」，`/api/login` 需要 `token`，
 > 桥接程序无法代为完成，这种站点需先关闭登录验证。
-
-### 客户端配置
-
-| 客户端 | 收件服务器（IMAP） | 发件服务器（SMTP） | 认证 |
-| --- | --- | --- | --- |
-| Thunderbird | `imap.你的域名`，993，SSL/TLS | `smtp.你的域名`，465，SSL/TLS（或 587，STARTTLS） | 普通密码 |
-| Apple Mail (macOS) | `imap.你的域名`，993，SSL/TLS | `smtp.你的域名`，465 或 587 | 普通密码 |
-| iOS 邮件 | `imap.你的域名`，993，SSL/TLS | `smtp.你的域名`，465 或 587 | 普通密码 |
-| Foxmail / 其他 | `imap.你的域名`，993，SSL/TLS | `smtp.你的域名`，465 或 587 | 普通密码 |
-| 本机调试 | `127.0.0.1:1143`（无证书时为明文） | `127.0.0.1:1250` | 普通密码 |
-
-- 用户名：cloud-mail 登录邮箱（如 `admin@example.com`）；末尾加 `*` 则只用该单邮箱
-- 密码：cloud-mail 登录密码
-- 不加 `*` 时，LIST 里会看到 `INBOX` / `Sent`（聚合）以及每个邮箱的 `<地址>` / `Sent:<地址>` 文件夹
-
----
-
-## 文件目录说明
-
-```text
-filetree
-├── Cargo.toml / Cargo.lock        工程与依赖锁定（release：LTO + strip）
-├── Dockerfile / .dockerignore    多阶段构建，运行期仅含二进制
-├── config.env.example            配置模板（KEY=VALUE）
-├── README.md                     本文档
-├── .github/workflows/release.yml 推送 v* 标签自动构建并发布 GitHub Release
-├── scripts/
-│   └── build-dist.sh             用 podman/docker 构建静态 musl 版到 dist/
-├── dev/
-│   ├── cm_mock.py                极简 mock cloud-mail 后端（本地联调）
-│   ├── e2e_test.py               协议层端到端测试（IMAP / SMTP 全流程）
-│   └── stdlib_test.py            imaplib / smtplib 兼容性冒烟
-├── src/
-│   ├── main.rs                   启动、命令行参数 / config.env 加载、TCP 监听与 TLS 握手、优雅退出
-│   ├── config.rs                 环境变量配置
-│   ├── api.rs                    cloud-mail HTTP 客户端（JWT 自动登录 / 刷新、接口封装）
-│   ├── model.rs                  cloud-mail 返回的数据结构（email / account / att）
-│   ├── store.rs                  账号、邮件快照、轮询、会话内 \Deleted、渲染缓存、发信
-│   ├── mime.rs                   把邮件记录渲染为 RFC 5322 / MIME，构造 ENVELOPE / BODYSTRUCTURE
-│   ├── imap.rs                   IMAP4rev1 服务端（词法分析、指令分发、IDLE）
-│   ├── smtp.rs                   SMTP 服务端（AUTH、DATA 解析、发信）
-│   ├── net.rs                    带缓冲的连接抽象、TLS 证书加载
-│   └── util.rs                   base64 / 日期 / 序列号集合 / quoted-printable 等工具
-└── dist/                         本机打包产物（不入 git，与 Release 同名同结构）
-```
 
 ---
 
