@@ -36,17 +36,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve version
-        id: ver
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            V="${GITHUB_REF_NAME#v}"
-          else
-            V=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
-          fi
-          echo "version=${V}" >> "$GITHUB_OUTPUT"
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -78,14 +67,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${{ steps.ver.outputs.version }}"
           TARGET="${{ matrix.target }}"
-          NAME="cloud-mail-smtp-v${VERSION}-${TARGET}"
+          # 资产名不带版本号（版本由 Release 标签体现），归档内二进制统一为 cloud-mail-smtp
+          NAME="cloud-mail-smtp-${TARGET}"
           mkdir -p dist "stage/${NAME}"
           cp "target/${TARGET}/release/cloud-mail-smtp" "stage/${NAME}/cloud-mail-smtp"
           chmod +x "stage/${NAME}/cloud-mail-smtp"
           cp config.env.example "stage/${NAME}/config.env.example"
-          # 归档内文件名统一为 cloud-mail-smtp / config.env.example，解压即用
           tar -czf "dist/${NAME}.tar.gz" -C "stage/${NAME}" cloud-mail-smtp config.env.example
           # 另外提供裸二进制，方便直接下载运行
           cp "stage/${NAME}/cloud-mail-smtp" "dist/${NAME}"
@@ -118,7 +106,7 @@ jobs:
           set -euo pipefail
           cp config.env.example dist/config.env.example
           cd dist
-          sha256sum cloud-mail-smtp-v* config.env.example > SHA256SUMS
+          sha256sum cloud-mail-smtp-* config.env.example > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release

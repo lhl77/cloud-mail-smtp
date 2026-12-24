@@ -4,18 +4,17 @@
 # 发布格式统一为「静态 musl 二进制」（x86_64-linux-musl，任意 Linux 直接运行，
 # 不依赖 glibc 版本），在 rust:1-alpine 容器里编译。
 #
-# 产出：
-#   dist/cloud-mail-smtp-v<版本>-x86_64-linux-musl           可直接运行的二进制
-#   dist/cloud-mail-smtp-v<版本>-x86_64-linux-musl.tar.gz    解压即用：cloud-mail-smtp + config.env.example
-#   dist/config.env.example                                  配置模板
-#   dist/SHA256SUMS                                          所有产物的 SHA-256
+# 产出（文件名不带版本号）：
+#   dist/cloud-mail-smtp             可直接运行的二进制
+#   dist/cloud-mail-smtp.tar.gz      解压即用：cloud-mail-smtp + config.env.example
+#   dist/config.env.example          配置模板
+#   dist/SHA256SUMS                  所有产物的 SHA-256
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
 OUT=dist
 TARGET=x86_64-linux-musl
-NAME="cloud-mail-smtp-v${VERSION}-${TARGET}"
+NAME="cloud-mail-smtp"
 mkdir -p "$OUT"
 
 CONTAINER=$(command -v podman || command -v docker || true)
@@ -45,7 +44,6 @@ TMPDIR_DIST=$(mktemp -d)
 mv -f "$TMPDIR_DIST/cloud-mail-smtp" "$OUT/$NAME"
 chmod +x "$OUT/$NAME"
 rm -rf "$TMPDIR_DIST"
-
 # 打包：解压后文件名统一为 cloud-mail-smtp
 STAGE=$(mktemp -d)
 cp "$OUT/$NAME" "$STAGE/cloud-mail-smtp"

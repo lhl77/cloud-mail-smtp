@@ -35,20 +35,21 @@
 
 | 平台 | Release 资产 | 说明 |
 | --- | --- | --- |
-| Linux x86_64 | `cloud-mail-smtp-v<版本>-x86_64-linux-musl.tar.gz` | 静态链接，任意 x86_64 Linux 直接运行 |
-| Linux arm64 | `cloud-mail-smtp-v<版本>-aarch64-linux-musl.tar.gz` | 静态链接，树莓派 / ARM VPS |
-| macOS arm64 | `cloud-mail-smtp-v<版本>-aarch64-apple-darwin.tar.gz` | Apple Silicon |
+| Linux x86_64 | `cloud-mail-smtp-x86_64-unknown-linux-musl.tar.gz` | 静态链接，任意 x86_64 Linux 直接运行 |
+| Linux arm64 | `cloud-mail-smtp-aarch64-unknown-linux-musl.tar.gz` | 静态链接，树莓派 / ARM VPS |
+| macOS arm64 | `cloud-mail-smtp-aarch64-apple-darwin.tar.gz` | Apple Silicon |
 | 通用 | `config.env.example`、`SHA256SUMS` | 配置模板与全部资产的 SHA-256 校验和 |
 
-每个平台同时提供**裸二进制**（如 `cloud-mail-smtp-v<版本>-x86_64-linux-musl`），可直接下载运行。
+每个平台同时提供**裸二进制**（如 `cloud-mail-smtp-x86_64-unknown-linux-musl`），可直接下载运行。
+压缩包内的可执行文件名称统一为 `cloud-mail-smtp`。
 
 ```bash
-VERSION=0.3.0
-TARGET=x86_64-linux-musl
-BASE=https://github.com/<owner>/cloud-mail-smtp/releases/download/v$VERSION
+# 资产名不带版本号，版本由 Release 标签体现
+TARGET=x86_64-unknown-linux-musl
+BASE=https://github.com/<owner>/cloud-mail-smtp/releases/latest/download
 
-curl -LO $BASE/cloud-mail-smtp-v$VERSION-$TARGET.tar.gz
-tar -xzf cloud-mail-smtp-v$VERSION-$TARGET.tar.gz     # 解压出 cloud-mail-smtp 与 config.env.example
+curl -LO $BASE/cloud-mail-smtp-$TARGET.tar.gz
+tar -xzf cloud-mail-smtp-$TARGET.tar.gz     # 解压出 cloud-mail-smtp 与 config.env.example
 chmod +x cloud-mail-smtp
 
 cp config.env.example config.env
@@ -59,8 +60,8 @@ vi config.env     # 一般只需填 CLOUD_MAIL_BASE_URL；登录用 cloud-mail �
 
 > 校验：`curl -LO $BASE/SHA256SUMS && sha256sum -c SHA256SUMS --ignore-missing`
 
-本机已构建的产物在 `dist/`（不入 git，与 Release 资产同名同结构）：`cloud-mail-smtp-v<版本>-<target>`、
-`...-<target>.tar.gz`、`config.env.example`、`SHA256SUMS`。
+本机用 `scripts/build-dist.sh` 构建的产物在 `dist/`（不入 git，与 Release 同名同结构）：
+`cloud-mail-smtp`（裸二进制）、`cloud-mail-smtp.tar.gz`、`config.env.example`、`SHA256SUMS`。
 
 ### 方式二：Docker
 
@@ -150,6 +151,19 @@ BRIDGE_DOMAIN=mail.example.com
 ```
 
 （登录用 cloud-mail 账号；其余均为可选）
+
+### 默认监听端口
+
+不做任何 `*_ADDR` 配置时，程序会占用以下 3 个端口（均绑定 `0.0.0.0`）：
+
+| 变量 | 默认值 | 绑定地址 | 协议 |
+| --- | --- | --- | --- |
+| `IMAP_ADDR` | `:993` | `0.0.0.0:993` | 未配证书：明文 IMAP；配了 `TLS_CERT` / `TLS_KEY`：隐式 TLS |
+| `SMTP_ADDR` | `:465` | `0.0.0.0:465` | 同上（SMTP） |
+| `SUBMISSION_ADDR` | `:587` | `0.0.0.0:587` | 始终明文；配了证书时支持 `STARTTLS` |
+
+`IMAP_PLAIN_ADDR` / `SMTP_PLAIN_ADDR` 默认不设置，不占端口（需要时再显式配置）。
+把某个变量置空（如 `SMTP_ADDR=`）即可禁用对应监听。程序无 HTTP 管理端口 / 指标端口，也不发起任何入站以外的连接。
 
 ---
 
@@ -246,7 +260,7 @@ WantedBy=multi-user.target
 ```
 
 ```bash
-sudo cp dist/cloud-mail-smtp-v0.3.0-x86_64-linux-musl /usr/local/bin/cloud-mail-smtp
+sudo cp dist/cloud-mail-smtp /usr/local/bin/cloud-mail-smtp
 sudo chmod +x /usr/local/bin/cloud-mail-smtp
 sudo install -d /etc/cloud-mail-smtp
 sudo cp config.env.example /etc/cloud-mail-smtp/config.env && sudo vi /etc/cloud-mail-smtp/config.env
