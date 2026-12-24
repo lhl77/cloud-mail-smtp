@@ -92,7 +92,17 @@ const FETCH_MAX_END: &str = "9999-12-31 23:59:59";
 /// 区间内邮件数超过它就继续二分（约 3 页）。
 const RANGE_SPLIT_MIN_ITEMS: u64 = 150;
 /// 并行拉取的最大并发请求数。
-const FETCH_CONCURRENCY: usize = 8;
+/// 每个区间会发 count + 多页 select，并发过高会把 cloud-mail 的 D1 打满（code=500
+/// Failed query），因此保守取 4，并加随机抖动错开峰值。
+const FETCH_CONCURRENCY: usize = 4;
+
+/// 根据区间起点生成 0~250ms 的确定性抖动，错开并发请求。
+fn range_jitter(start: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    start.hash(&mut h);
+    h.finish() % 250
+}
 
 fn fmt_dt(dt: NaiveDateTime) -> String {
     dt.format("%Y-%m-%d %H:%M:%S").to_string()
@@ -583,6 +593,7 @@ impl Store {
             let end = FETCH_MAX_END.to_string();
             set.spawn(async move {
                 let _permit = sem.acquire_owned().await;
+                tokio::time::sleep(Duration::from_millis(range_jitter(&start))).await;
                 me.fetch_range(key, start, end).await
             });
         }
@@ -595,6 +606,7 @@ impl Store {
                         let sem = sem.clone();
                         set.spawn(async move {
                             let _permit = sem.acquire_owned().await;
+                            tokio::time::sleep(Duration::from_millis(range_jitter(&s))).await;
                             me.fetch_range(key, s, e).await
                         });
                     }
@@ -1038,7 +1050,15 @@ impl Store {
                     me.snapshots.read().unwrap().keys().copied().collect();
                 let mut errs = 0u32;
                 for key in keys {
-                    match me.refresh_mailbox(key, full).await {
+                    // 周期性全量重拉只对「小文件夹（<=200 封）」做（每 5 分钟）：
+                    // 大文件夹每次全量会把 D1 读爆（cloud-mail 后端报 code=500 Failed query），
+                    // 大文件夹的新邮件/标志变化由增量同步处理，数量对不上时仍会自动全量重建。
+                    let small = me
+                        .snapshot(key)
+                        .map(|s| s.items.len() <= 200)
+                        .unwrap_or(true);
+                    let key_full = full && small;
+                    match me.refresh_mailbox(key, key_full).await {
                         Ok(true) => {
                             debug!("轮询发现 {} 有变化", key.kind.name());
                             me.signal();

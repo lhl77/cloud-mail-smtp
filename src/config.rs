@@ -170,7 +170,7 @@ impl Config {
             smtp_addr: None,
             smtp_plain_addr: None,
             submission_addr: None,
-            poll_interval: Duration::from_secs(30),
+            poll_interval: Duration::from_secs(60),
             max_message_size: 25 * 1024 * 1024,
             r2_domain: None,
         }

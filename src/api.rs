@@ -25,15 +25,38 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn new(code: i64, message: impl Into<String>) -> Self {
+        // cloud-mail 的 D1 查询失败会把整条 SQL 塞进 message（几千字符），日志不可读：
+        // 压缩空白并截断到 ~300 字符。
+        let raw: String = message.into();
+        let mut msg = String::with_capacity(raw.len().min(320));
+        let mut last_space = false;
+        let mut n = 0usize;
+        for ch in raw.chars() {
+            if ch.is_whitespace() {
+                if !last_space {
+                    msg.push(' ');
+                    n += 1;
+                }
+                last_space = true;
+            } else {
+                msg.push(ch);
+                n += 1;
+                last_space = false;
+            }
+            if n >= 300 {
+                msg.push('…');
+                break;
+            }
+        }
         ApiError {
             code,
-            message: message.into(),
+            message: msg.trim().to_string(),
         }
     }
 
-    /// 是否属于云端临时故障（网络错误 / Cloudflare 5xx / 1102 等），可重试。
+    /// 是否属于云端临时故障（网络错误 / Cloudflare 5xx / D1 500 / 1102 等），可重试。
     pub fn transient(&self) -> bool {
-        matches!(self.code, 0 | 502 | 503 | 504)
+        self.code == 0 || self.code >= 500
     }
 }
 
@@ -337,8 +360,8 @@ impl ApiClient {
             if env.code == 200 {
                 return Ok(env.data);
             }
-            // 云端临时故障（503 等）：退避重试（发信等 POST 不重试，避免重复投递）
-            if retry_server && (matches!(env.code, 502 | 503 | 504) || status >= 500) && server_retries < 5 {
+            // 云端临时故障（500 查询失败 / 502 / 503 / 504 / 1102 等）：退避重试（发信等 POST 不重试，避免重复投递）
+            if retry_server && (env.code >= 500 || status >= 500) && server_retries < 5 {
                 server_retries += 1;
                 let delay = (300u64 * 2u64.pow(server_retries.min(4) as u32)).min(3000);
                 warn!(
@@ -565,4 +588,27 @@ impl ApiClient {
 
 fn truncate(s: &str) -> String {
     s.chars().take(200).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_transient_and_compact() {
+        // D1 查询失败（code=500）与 Cloudflare 5xx 都算临时故障，应重试
+        assert!(ApiError::new(500, "Failed query").transient());
+        assert!(ApiError::new(503, "").transient());
+        assert!(ApiError::new(0, "network").transient());
+        // 业务拒绝不重试
+        assert!(!ApiError::new(400, "bad").transient());
+        assert!(!ApiError::new(401, "unauth").transient());
+
+        // 超长 SQL 错误消息应被压缩并截断，保持日志可读
+        let long = format!("Failed query: {}\nparams: 1,2,3", "a\n  b ".repeat(500));
+        let e = ApiError::new(500, long);
+        assert!(e.message.chars().count() <= 301);
+        assert!(!e.message.contains('\n'));
+        assert!(e.message.starts_with("Failed query: a b a b"));
+    }
 }
