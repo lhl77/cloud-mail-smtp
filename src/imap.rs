@@ -1,14 +1,16 @@
 //! IMAP4rev1 服务端：把 cloud-mail 的收件 / 发件记录翻译为 IMAP 协议。
 //!
-//! 暴露的邮箱：
-//! - `INBOX`：当前用户全部账号的收件（cloud-mail `type=0`）
-//! - `Sent`：当前用户全部账号的发件（cloud-mail `type=1`）
+//! 登录透传 cloud-mail 账号：用户名为 cloud-mail 登录邮箱，密码为 cloud-mail 密码。
+//! 邮箱（文件夹）映射：
+//! - `user@example.com`（多邮箱）：`INBOX` / `Sent`（全部邮箱聚合）
+//!   + 每个邮箱 `<邮箱地址>`（收件）/ `<邮箱地址>/Sent`（发件）
+//! - `user@example.com*`（单邮箱）：只暴露该邮箱的 `INBOX` / `Sent`
 //!
 //! 支持的指令：CAPABILITY / NOOP / LOGOUT / ID / LOGIN / AUTHENTICATE / STARTTLS /
 //! SELECT / EXAMINE / STATUS / LIST / LSUB / SUBSCRIBE / UNSUBSCRIBE / CHECK /
 //! CLOSE / EXPUNGE / FETCH / SEARCH / STORE / UID / IDLE / NAMESPACE / ENABLE。
 //!
-//! 不支持：文件夹（CREATE/DELETE/RENAME/COPY/MOVE/APPEND）、CONDSTORE、QRESYNC。
+//! 不支持：文件夹操作（CREATE/DELETE/RENAME/COPY/MOVE/APPEND）、CONDSTORE、QRESYNC。
 //! cloud-mail 没有“标记未读”接口，未读状态由本地状态文件覆盖模拟。
 
 use std::borrow::Cow;
@@ -23,7 +25,8 @@ use tracing::debug;
 use crate::mime;
 use crate::model::EmailItem;
 use crate::net::{null_conn, AsyncStream, Conn};
-use crate::store::{MailboxKind, Store};
+use crate::registry::Registry;
+use crate::store::{Folder, LoginMode, Store};
 use crate::util::*;
 
 // ---------- 入口 ----------
@@ -31,17 +34,19 @@ use crate::util::*;
 /// 处理一条 IMAP 连接。`implicit_tls` 为 true 时连接已由监听层完成 TLS 握手。
 pub async fn serve(
     stream: Box<dyn AsyncStream>,
-    store: Arc<Store>,
+    registry: Arc<Registry>,
     tls: Option<TlsAcceptor>,
     implicit_tls: bool,
 ) {
     let conn = Conn::new(stream);
     let mut s = Session {
-        store,
+        registry,
         conn,
         tls,
         tls_active: implicit_tls,
         authed: false,
+        store: None,
+        mode: LoginMode::Multi,
         selected: None,
         read_only: false,
         known: Vec::new(),
@@ -174,16 +179,28 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::Other, e.to_string())
 }
 
+/// 去掉 IMAP 响应文本中的换行，避免响应被注入。
+fn sanitize_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .take(200)
+        .collect()
+}
+
 // ---------- 会话 ----------
 
 struct Session {
-    store: Arc<Store>,
+    registry: Arc<Registry>,
     conn: Conn,
     tls: Option<TlsAcceptor>,
     /// 当前连接是否已处于 TLS 之下
     tls_active: bool,
     authed: bool,
-    selected: Option<MailboxKind>,
+    /// 认证成功后的用户共享状态
+    store: Option<Arc<Store>>,
+    /// 登录模式（用户名带 `*` 为单邮箱）
+    mode: LoginMode,
+    selected: Option<Folder>,
     read_only: bool,
     /// 客户端视角下的邮箱内容（按 emailId 升序），下标+1 即 IMAP 序号
     known: Vec<u64>,
@@ -216,12 +233,21 @@ impl Session {
         v.join(" ")
     }
 
-    fn check_credentials(&self, user: &str, pass: &str) -> bool {
-        let u_ok = match &self.store.cfg.bridge_username {
-            Some(u) => u.eq_ignore_ascii_case(user.trim()),
-            None => true,
-        };
-        u_ok && pass == self.store.cfg.bridge_password
+    /// 已认证会话的共享状态。
+    fn st(&self) -> &Arc<Store> {
+        self.store.as_ref().expect("authenticated session has store")
+    }
+
+    /// 透传登录 cloud-mail 账号（用户名可带 `*` 后缀表示单邮箱模式）。
+    async fn do_login(&mut self, user: &str, pass: &str) -> Result<(), String> {
+        let (store, mode) = self.registry.login(user, pass).await?;
+        self.store = Some(store);
+        self.mode = mode;
+        self.authed = true;
+        self.selected = None;
+        self.known.clear();
+        self.known_flags.clear();
+        Ok(())
     }
 
     async fn greeting(&mut self) -> io::Result<()> {
@@ -368,17 +394,21 @@ impl Session {
                 let pass = args.get(1).and_then(|t| t.string()).unwrap_or_default();
                 if self.authed {
                     self.ok(tag, "LOGIN completed").await?;
-                } else if self.check_credentials(&user, &pass) {
-                    self.authed = true;
-                    let caps = self.capabilities();
-                    self.send(&format!(
-                        "{} OK [CAPABILITY {}] LOGIN completed\r\n",
-                        tag, caps
-                    ))
-                    .await?;
                 } else {
-                    self.no(tag, "[AUTHENTICATIONFAILED] Invalid credentials")
-                        .await?;
+                    match self.do_login(&user, &pass).await {
+                        Ok(()) => {
+                            let caps = self.capabilities();
+                            self.send(&format!(
+                                "{} OK [CAPABILITY {}] LOGIN completed\r\n",
+                                tag, caps
+                            ))
+                            .await?;
+                        }
+                        Err(msg) => {
+                            self.no(tag, &format!("[AUTHENTICATIONFAILED] {}", sanitize_text(&msg)))
+                                .await?;
+                        }
+                    }
                 }
             }
             "AUTHENTICATE" => self.cmd_authenticate(tag, args).await?,
@@ -391,6 +421,8 @@ impl Session {
                     self.upgrade_tls().await?;
                     // RFC 3501：STARTTLS 后必须重新开始（清空认证与选中状态）
                     self.authed = false;
+                    self.store = None;
+                    self.mode = LoginMode::Multi;
                     self.selected = None;
                     self.known.clear();
                     self.known_flags.clear();
@@ -497,19 +529,20 @@ impl Session {
         };
 
         match creds {
-            Some((u, p)) if self.check_credentials(&u, &p) => {
-                self.authed = true;
-                let caps = self.capabilities();
-                self.send(&format!(
-                    "{} OK [CAPABILITY {}] AUTHENTICATE completed\r\n",
-                    tag, caps
-                ))
-                .await
-            }
-            Some(_) => {
-                self.no(tag, "[AUTHENTICATIONFAILED] Invalid credentials")
+            Some((u, p)) => match self.do_login(&u, &p).await {
+                Ok(()) => {
+                    let caps = self.capabilities();
+                    self.send(&format!(
+                        "{} OK [CAPABILITY {}] AUTHENTICATE completed\r\n",
+                        tag, caps
+                    ))
                     .await
-            }
+                }
+                Err(msg) => {
+                    self.no(tag, &format!("[AUTHENTICATIONFAILED] {}", sanitize_text(&msg)))
+                        .await
+                }
+            },
             None => {
                 self.no(tag, "Unsupported authentication mechanism")
                     .await
@@ -537,21 +570,21 @@ impl Session {
             Some(n) => n,
             None => return self.bad(tag, "Missing mailbox name").await,
         };
-        let mb = match MailboxKind::parse(&name) {
-            Some(m) => m,
+        let store = self.st().clone();
+        let folder = match store.find_folder(&self.mode, &name) {
+            Some(f) => f,
             None => return self.no(tag, "Mailbox does not exist").await,
         };
-        let snap = match self.store.ensure_snapshot(mb).await {
+        let snap = match store.ensure_snapshot(folder.key).await {
             Ok(s) => s,
             Err(e) => return self.no(tag, &format!("Cannot open mailbox: {}", e)).await,
         };
-        self.selected = Some(mb);
+        self.selected = Some(folder);
         self.read_only = readonly;
         self.known = snap.items.iter().map(|i| i.email_id).collect();
         self.known_flags.clear();
         for it in &snap.items {
-            self.known_flags
-                .insert(it.email_id, self.store.flags_for(it));
+            self.known_flags.insert(it.email_id, store.flags_for(it));
         }
         let uidnext = self.known.last().copied().unwrap_or(0) + 1;
         let uidvalidity = snap.uid_validity;
@@ -575,8 +608,9 @@ impl Session {
 
     async fn cmd_status(&mut self, tag: &str, args: &[Tok]) -> io::Result<()> {
         let name = args.first().and_then(|t| t.string()).unwrap_or_default();
-        let mb = match MailboxKind::parse(&name) {
-            Some(m) => m,
+        let store = self.st().clone();
+        let folder = match store.find_folder(&self.mode, &name) {
+            Some(f) => f,
             None => return self.no(tag, "Mailbox does not exist").await,
         };
         let want: Vec<String> = match args.get(1) {
@@ -587,12 +621,12 @@ impl Session {
                 .collect(),
             _ => Vec::new(),
         };
-        let snap = match self.store.ensure_snapshot(mb).await {
+        let snap = match store.ensure_snapshot(folder.key).await {
             Ok(s) => s,
             Err(e) => return self.no(tag, &format!("Cannot open mailbox: {}", e)).await,
         };
         let messages = snap.items.len();
-        let unseen = snap.items.iter().filter(|i| !self.store.is_seen(i)).count();
+        let unseen = snap.items.iter().filter(|i| !store.is_seen(i)).count();
         let uidnext = snap.items.last().map(|i| i.email_id + 1).unwrap_or(1);
         let mut parts = Vec::new();
         for w in &want {
@@ -611,7 +645,7 @@ impl Session {
         }
         self.send(&format!(
             "* STATUS {} ({})\r\n",
-            imap_quoted(mb.name()),
+            imap_quoted(&folder.name),
             parts.join(" ")
         ))
         .await?;
@@ -629,13 +663,25 @@ impl Session {
                 .await?;
             return self.ok(tag, &format!("{} completed", verb)).await;
         }
+        let store = self.st().clone();
+        let folders = store.folders(&self.mode);
         let upper = pattern.to_ascii_uppercase();
-        for mb in MailboxKind::all() {
-            let name = mb.name();
+        for f in &folders {
+            let name = &f.name;
             if imap_wildcard_match(&pattern, name, '/') || imap_wildcard_match(&upper, name, '/') {
+                // 是否有子文件夹（如 `addr` 下挂 `addr/Sent`）
+                let prefix = format!("{}/", name);
+                let has_children = folders
+                    .iter()
+                    .any(|c| c.name.len() > prefix.len() && c.name.starts_with(&prefix));
                 self.send(&format!(
-                    "* {} (\\HasNoChildren) \"/\" {}\r\n",
+                    "* {} ({}) \"/\" {}\r\n",
                     verb,
+                    if has_children {
+                        "\\HasChildren"
+                    } else {
+                        "\\HasNoChildren"
+                    },
                     imap_quoted(name)
                 ))
                 .await?;
@@ -648,11 +694,12 @@ impl Session {
 
     /// 对比客户端已知快照与最新快照，发送 EXPUNGE / EXISTS / FETCH FLAGS。
     async fn sync_view(&mut self) -> io::Result<()> {
-        let mb = match self.selected {
-            Some(m) => m,
+        let key = match &self.selected {
+            Some(f) => f.key,
             None => return Ok(()),
         };
-        let snap = match self.store.snapshot(mb) {
+        let store = self.st().clone();
+        let snap = match store.snapshot(key) {
             Some(s) => s,
             None => return Ok(()),
         };
@@ -693,7 +740,7 @@ impl Session {
                 Ok(idx) => idx + 1,
                 Err(_) => continue,
             };
-            let cur = self.store.flags_for(it);
+            let cur = store.flags_for(it);
             let cur_s = cur.join(" ");
             let old_s = self
                 .known_flags
@@ -750,11 +797,12 @@ impl Session {
             Some(e) => e,
             None => return self.bad(tag, "Invalid sequence set").await,
         };
-        let mb = match self.selected {
-            Some(m) => m,
+        let key = match &self.selected {
+            Some(f) => f.key,
             None => return self.bad(tag, "No mailbox selected").await,
         };
-        let snap = match self.store.snapshot(mb) {
+        let store = self.st().clone();
+        let snap = match store.snapshot(key) {
             Some(s) => s,
             None => return self.ok(tag, "FETCH completed").await,
         };
@@ -782,12 +830,12 @@ impl Session {
                 Err(_) => continue,
             };
             if mark_seen {
-                let _ = self.store.set_seen(&[uid], true).await;
+                let _ = store.set_seen(&[uid], true).await;
             }
             let rendered = if need_full {
-                self.store.render(&item).await
+                store.render(&item).await
             } else {
-                self.store.render_meta(&item).await
+                store.render_meta(&item).await
             };
 
             let mut out: Vec<u8> = Vec::with_capacity(512);
@@ -796,7 +844,7 @@ impl Session {
             for it in &items {
                 match it {
                     FetchItem::Flags => {
-                        let mut flags = self.store.flags_for(&item);
+                        let mut flags = store.flags_for(&item);
                         if mark_seen && !has_flag(&flags, "\\Seen") {
                             flags.insert(0, "\\Seen".to_string());
                         }
@@ -909,11 +957,12 @@ impl Session {
             Some(e) => e,
             None => return self.bad(tag, "Invalid sequence set").await,
         };
-        let mb = match self.selected {
-            Some(m) => m,
+        let key = match &self.selected {
+            Some(f) => f.key,
             None => return self.bad(tag, "No mailbox selected").await,
         };
-        let snap = match self.store.snapshot(mb) {
+        let store = self.st().clone();
+        let snap = match store.snapshot(key) {
             Some(s) => s,
             None => return self.ok(tag, "STORE completed").await,
         };
@@ -925,10 +974,10 @@ impl Session {
                 Ok(idx) => snap.items[idx].clone(),
                 Err(_) => continue,
             };
-            let cur = self.store.flags_for(&item);
+            let cur = store.flags_for(&item);
             let cur_seen = has_flag(&cur, "\\Seen");
             let cur_flagged = has_flag(&cur, "\\Flagged");
-            let cur_deleted = self.store.is_deleted(uid);
+            let cur_deleted = store.is_deleted(uid);
             let cur_answered = has_flag(&cur, "\\Answered");
 
             let (new_seen, new_flagged, new_deleted, new_answered) = match op.as_str() {
@@ -953,16 +1002,16 @@ impl Session {
             };
 
             if new_seen != cur_seen {
-                let _ = self.store.set_seen(&[uid], new_seen).await;
+                let _ = store.set_seen(&[uid], new_seen).await;
             }
             if new_flagged != cur_flagged {
-                let _ = self.store.set_flagged(uid, new_flagged).await;
+                let _ = store.set_flagged(uid, new_flagged).await;
             }
             if new_deleted != cur_deleted {
-                self.store.set_deleted(&[uid], new_deleted);
+                store.set_deleted(&[uid], new_deleted);
             }
             if new_answered != cur_answered {
-                self.store.set_answered(&[uid], new_answered).await;
+                store.set_answered(&[uid], new_answered).await;
             }
 
             let mut flags: Vec<String> = Vec::new();
@@ -1021,11 +1070,12 @@ impl Session {
             keys.push(SearchKey::All);
         }
 
-        let mb = match self.selected {
-            Some(m) => m,
+        let key = match &self.selected {
+            Some(f) => f.key,
             None => return self.bad(tag, "No mailbox selected").await,
         };
-        let snap = match self.store.snapshot(mb) {
+        let store = self.st().clone();
+        let snap = match store.snapshot(key) {
             Some(s) => s,
             None => return self.ok(tag, "SEARCH completed").await,
         };
@@ -1038,7 +1088,7 @@ impl Session {
                 seq: (idx + 1) as u64,
                 uid: item.email_id,
                 item,
-                store: &self.store,
+                store: &store,
                 seq_max,
                 uid_max,
             };
@@ -1079,11 +1129,12 @@ impl Session {
         if self.read_only {
             return self.no(tag, "Mailbox is read-only").await;
         }
-        let mb = match self.selected {
-            Some(m) => m,
+        let key = match &self.selected {
+            Some(f) => f.key,
             None => return self.bad(tag, "No mailbox selected").await,
         };
-        let snap = match self.store.snapshot(mb) {
+        let store = self.st().clone();
+        let snap = match store.snapshot(key) {
             Some(s) => s,
             None => return self.ok(tag, "EXPUNGE completed").await,
         };
@@ -1101,16 +1152,16 @@ impl Session {
         let ids: Vec<u64> = snap
             .items
             .iter()
-            .filter(|i| self.store.is_deleted(i.email_id) && filter.contains(&i.email_id))
+            .filter(|i| store.is_deleted(i.email_id) && filter.contains(&i.email_id))
             .map(|i| i.email_id)
             .collect();
         if ids.is_empty() {
             return self.ok(tag, "EXPUNGE completed").await;
         }
-        if let Err(e) = self.store.api.delete(&ids).await {
+        if let Err(e) = store.api.delete(&ids).await {
             return self.no(tag, &format!("Delete failed: {}", e)).await;
         }
-        self.store.remove_items(&ids);
+        store.remove_items(&ids);
 
         let set: HashSet<u64> = ids.into_iter().collect();
         let mut i = 0;
@@ -1128,21 +1179,22 @@ impl Session {
     }
 
     async fn cmd_close(&mut self, tag: &str) -> io::Result<()> {
-        let mb = match self.selected {
-            Some(m) => m,
+        let key = match &self.selected {
+            Some(f) => f.key,
             None => return self.bad(tag, "No mailbox selected").await,
         };
+        let store = self.st().clone();
         if !self.read_only {
-            if let Some(snap) = self.store.snapshot(mb) {
+            if let Some(snap) = store.snapshot(key) {
                 let ids: Vec<u64> = snap
                     .items
                     .iter()
-                    .filter(|i| self.store.is_deleted(i.email_id))
+                    .filter(|i| store.is_deleted(i.email_id))
                     .map(|i| i.email_id)
                     .collect();
                 if !ids.is_empty() {
-                    let _ = self.store.api.delete(&ids).await;
-                    self.store.remove_items(&ids);
+                    let _ = store.api.delete(&ids).await;
+                    store.remove_items(&ids);
                 }
             }
         }
@@ -1157,7 +1209,7 @@ impl Session {
 
     async fn cmd_idle(&mut self, tag: &str) -> io::Result<bool> {
         self.send("+ idling\r\n").await?;
-        let mut rx = self.store.subscribe();
+        let mut rx = self.st().subscribe();
         self.sync_view().await?;
 
         loop {

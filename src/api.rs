@@ -31,13 +31,11 @@ impl ApiError {
     }
 }
 
-/// 登录凭据来源。
+/// 登录凭据（透传 cloud-mail 账号邮箱与密码，401 时自动重新登录）。
 #[derive(Clone)]
-enum Credentials {
-    /// 直接使用给定的 JWT，不自动登录
-    StaticToken,
-    /// 用邮箱 + 密码自动登录，401 时自动刷新
-    Password { email: String, password: String },
+struct Credentials {
+    email: String,
+    password: String,
 }
 
 #[derive(Deserialize)]
@@ -53,9 +51,47 @@ struct Envelope {
 pub struct ApiClient {
     http: reqwest::Client,
     base_url: String,
-    creds: Credentials,
+    creds: RwLock<Credentials>,
     token: RwLock<Option<String>>,
     login_lock: Mutex<()>,
+}
+
+/// 构造 HTTP 客户端（统一超时与 UA）。
+pub fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent(concat!("cloud-mail-smtp/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("build http client")
+}
+
+/// 透传登录：调用 cloud-mail `POST /api/login`，成功返回 JWT。
+pub async fn api_login(
+    http: &reqwest::Client,
+    base_url: &str,
+    email: &str,
+    password: &str,
+) -> Result<String, ApiError> {
+    let url = format!("{}/api/login", base_url.trim_end_matches('/'));
+    let resp = http
+        .post(&url)
+        .json(&json!({ "email": email, "password": password }))
+        .send()
+        .await
+        .map_err(|e| ApiError::new(0, format!("登录请求失败: {}", e)))?;
+    let status = resp.status().as_u16() as i64;
+    let text = resp.text().await.unwrap_or_default();
+    let env: Envelope = serde_json::from_str(&text)
+        .map_err(|_| ApiError::new(status, format!("登录响应解析失败: {}", truncate(&text))))?;
+    if env.code != 200 {
+        return Err(ApiError::new(env.code, env.message));
+    }
+    env.data
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| ApiError::new(500, "登录响应缺少 token"))
 }
 
 /// 邮件列表查询参数（对应 `/api/email/list`）。
@@ -63,6 +99,8 @@ pub struct ApiClient {
 pub struct EmailQuery {
     /// 0 收件 / 1 发件
     pub kind: i32,
+    /// 账号过滤：`None` = 全部邮箱（allReceive=1）；`Some(id)` = 单个邮箱（allReceive=0）
+    pub account_id: Option<u64>,
     /// 0 按最新在前（desc），1 按最旧在前（asc）
     pub time_sort: i32,
     /// 游标邮件 id；0 表示第一页
@@ -80,6 +118,7 @@ impl Default for EmailQuery {
     fn default() -> Self {
         EmailQuery {
             kind: 0,
+            account_id: None,
             time_sort: 0,
             email_id: 0,
             size: 50,
@@ -132,36 +171,34 @@ pub struct SendPayload {
 }
 
 impl ApiClient {
-    pub fn new(
-        base_url: &str,
-        token: Option<String>,
-        email: Option<String>,
-        password: Option<String>,
-    ) -> Arc<Self> {
-        let (creds, initial_token) = match token {
-            Some(t) => (Credentials::StaticToken, Some(t)),
-            None => (
-                Credentials::Password {
-                    email: email.unwrap_or_default(),
-                    password: password.unwrap_or_default(),
-                },
-                None,
-            ),
+    pub fn new(base_url: &str, email: &str, password: &str) -> Arc<Self> {
+        let creds = Credentials {
+            email: email.to_string(),
+            password: password.to_string(),
         };
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .connect_timeout(Duration::from_secs(15))
-            .user_agent(concat!("cloud-mail-smtp/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("build http client");
-
         Arc::new(ApiClient {
-            http,
+            http: build_http_client(),
             base_url: base_url.trim_end_matches('/').to_string(),
-            creds,
-            token: RwLock::new(initial_token),
+            creds: RwLock::new(creds),
+            token: RwLock::new(None),
             login_lock: Mutex::new(()),
         })
+    }
+
+    /// 写入外部透传登录拿到的 JWT。
+    pub async fn set_token(&self, token: String) {
+        *self.token.write().await = Some(token);
+    }
+
+    /// 当前缓存的密码是否与给定一致（用于避免重复调用 `/api/login`）。
+    pub async fn password_matches(&self, password: &str) -> bool {
+        self.creds.read().await.password == password
+    }
+
+    /// 密码变更后更新凭据与 token。
+    pub async fn replace_credentials(&self, password: String, token: String) {
+        self.creds.write().await.password = password;
+        *self.token.write().await = Some(token);
     }
 
     /// 读取当前 token（不含日志输出）。
@@ -180,37 +217,11 @@ impl ApiClient {
                 return Ok(t);
             }
         }
-        let (email, password) = match &self.creds {
-            Credentials::StaticToken => {
-                return Err(ApiError::new(
-                    401,
-                    "未配置 CLOUD_MAIL_EMAIL/CLOUD_MAIL_PASSWORD，无法自动登录刷新已失效的 CLOUD_MAIL_TOKEN",
-                ))
-            }
-            Credentials::Password { email, password } => (email.clone(), password.clone()),
+        let (email, password) = {
+            let c = self.creds.read().await;
+            (c.email.clone(), c.password.clone())
         };
-
-        let url = format!("{}/api/login", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .json(&json!({ "email": email, "password": password }))
-            .send()
-            .await
-            .map_err(|e| ApiError::new(0, format!("登录请求失败: {}", e)))?;
-        let status = resp.status().as_u16() as i64;
-        let text = resp.text().await.unwrap_or_default();
-        let env: Envelope = serde_json::from_str(&text)
-            .map_err(|_| ApiError::new(status, format!("登录响应解析失败: {}", truncate(&text))))?;
-        if env.code != 200 {
-            return Err(ApiError::new(env.code, env.message));
-        }
-        let token = env
-            .data
-            .get("token")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ApiError::new(500, "登录响应缺少 token"))?
-            .to_string();
+        let token = api_login(&self.http, &self.base_url, &email, &password).await?;
         *self.token.write().await = Some(token.clone());
         Ok(token)
     }
@@ -264,11 +275,9 @@ impl ApiClient {
             }
             let is_auth = env.code == 401 || status == 401;
             if is_auth && !retried {
-                if matches!(self.creds, Credentials::Password { .. }) {
-                    retried = true;
-                    self.relogin(true).await?;
-                    continue;
-                }
+                retried = true;
+                self.relogin(true).await?;
+                continue;
             }
             return Err(ApiError::new(env.code, env.message));
         }
@@ -310,9 +319,15 @@ impl ApiClient {
     /// 邮件列表（游标分页）。
     pub async fn email_list(&self, q: &EmailQuery) -> Result<EmailListData, ApiError> {
         let mut params: Vec<(String, String)> = vec![
-            ("accountId".into(), "0".into()),
+            (
+                "accountId".into(),
+                q.account_id.unwrap_or(0).to_string(),
+            ),
+            (
+                "allReceive".into(),
+                if q.account_id.is_some() { "0".into() } else { "1".into() },
+            ),
             ("type".into(), q.kind.to_string()),
-            ("allReceive".into(), "1".into()),
             ("size".into(), q.size.min(50).to_string()),
             ("timeSort".into(), q.time_sort.to_string()),
             ("full".into(), if q.full { "1".into() } else { "0".into() }),

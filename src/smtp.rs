@@ -16,24 +16,27 @@ use tracing::debug;
 
 use crate::api::{SendAttachment, SendPayload};
 use crate::net::{null_conn, AsyncStream, Conn};
-use crate::store::Store;
+use crate::registry::Registry;
+use crate::store::{LoginMode, Store};
 use crate::util::b64_encode;
 
 /// 处理一条 SMTP 连接。`implicit_tls` 为 true 时连接已由监听层完成 TLS 握手。
 pub async fn serve(
     stream: Box<dyn AsyncStream>,
-    store: Arc<Store>,
+    registry: Arc<Registry>,
     tls: Option<TlsAcceptor>,
     implicit_tls: bool,
 ) {
     let conn = Conn::new(stream);
     let mut s = Session {
-        store,
+        registry,
         conn,
         tls,
         tls_active: implicit_tls,
         helo: None,
         authed: false,
+        store: None,
+        mode: LoginMode::Multi,
         mail_from: None,
         rcpt_to: Vec::new(),
     };
@@ -43,12 +46,16 @@ pub async fn serve(
 }
 
 struct Session {
-    store: Arc<Store>,
+    registry: Arc<Registry>,
     conn: Conn,
     tls: Option<TlsAcceptor>,
     tls_active: bool,
     helo: Option<String>,
     authed: bool,
+    /// 认证成功后的用户共享状态
+    store: Option<Arc<Store>>,
+    /// 登录模式（用户名带 `*` 为单邮箱）
+    mode: LoginMode,
     mail_from: Option<String>,
     rcpt_to: Vec<String>,
 }
@@ -59,7 +66,7 @@ impl Session {
     }
 
     fn domain(&self) -> String {
-        self.store.cfg.bridge_domain.clone()
+        self.registry.cfg().bridge_domain.clone()
     }
 
     fn reset_transaction(&mut self) {
@@ -67,12 +74,19 @@ impl Session {
         self.rcpt_to.clear();
     }
 
-    fn check_credentials(&self, user: &str, pass: &str) -> bool {
-        let u_ok = match &self.store.cfg.bridge_username {
-            Some(u) => u.eq_ignore_ascii_case(user.trim()),
-            None => true,
-        };
-        u_ok && pass == self.store.cfg.bridge_password
+    /// 透传登录 cloud-mail 账号（用户名可带 `*` 后缀表示单邮箱模式）。
+    async fn do_login(&mut self, user: &str, pass: &str) -> Result<(), String> {
+        let (store, mode) = self.registry.login(user, pass).await?;
+        self.store = Some(store);
+        self.mode = mode;
+        self.authed = true;
+        Ok(())
+    }
+
+    fn clear_auth(&mut self) {
+        self.authed = false;
+        self.store = None;
+        self.mode = LoginMode::Multi;
     }
 
     async fn run(&mut self) -> io::Result<()> {
@@ -101,7 +115,7 @@ impl Session {
                 "EHLO" => self.cmd_ehlo(rest).await?,
                 "HELO" => {
                     self.helo = Some(rest.to_string());
-                    self.authed = false;
+                    self.clear_auth();
                     self.reset_transaction();
                     let d = self.domain();
                     self.send(&format!("250 {}\r\n", d)).await?;
@@ -139,12 +153,12 @@ impl Session {
 
     async fn cmd_ehlo(&mut self, rest: &str) -> io::Result<()> {
         self.helo = Some(rest.to_string());
-        self.authed = false;
+        self.clear_auth();
         self.reset_transaction();
         let d = self.domain();
         let mut lines: Vec<String> = Vec::new();
         lines.push(format!("{d} Hello {}", sanitize_one_line(rest)));
-        lines.push(format!("SIZE {}", self.store.cfg.max_message_size));
+        lines.push(format!("SIZE {}", self.registry.cfg().max_message_size));
         lines.push("8BITMIME".to_string());
         lines.push("AUTH PLAIN LOGIN".to_string());
         if self.tls.is_some() && !self.tls_active {
@@ -221,14 +235,16 @@ impl Session {
         };
 
         match creds {
-            Some((u, p)) if self.check_credentials(&u, &p) => {
-                self.authed = true;
-                self.send("235 2.7.0 Authentication successful\r\n").await
-            }
-            Some(_) => {
-                self.send("535 5.7.8 Authentication credentials invalid\r\n")
+            Some((u, p)) => match self.do_login(&u, &p).await {
+                Ok(()) => self.send("235 2.7.0 Authentication successful\r\n").await,
+                Err(msg) => {
+                    self.send(&format!(
+                        "535 5.7.8 Authentication credentials invalid: {}\r\n",
+                        sanitize_one_line(&msg)
+                    ))
                     .await
-            }
+                }
+            },
             None => {
                 self.send("504 5.5.4 Unrecognized authentication type\r\n")
                     .await
@@ -244,7 +260,12 @@ impl Session {
             Some(a) => a,
             None => return self.send("501 5.5.4 Syntax: MAIL FROM:<address>\r\n").await,
         };
-        if !self.store.is_own_account(&addr) {
+        let own = self
+            .store
+            .as_ref()
+            .map(|s| s.is_own_account(&addr))
+            .unwrap_or(false);
+        if !own {
             // From 不是用户账号时回退（后续 build_payload 里会改写）
             debug!("MAIL FROM {} 不是当前用户的邮箱账号，将回退到默认发件账号", addr);
         }
@@ -301,7 +322,7 @@ impl Session {
         self.conn = Conn::new(Box::new(tls_stream));
         self.tls_active = true;
         self.helo = None;
-        self.authed = false;
+        self.clear_auth();
         self.reset_transaction();
         Ok(())
     }
@@ -318,7 +339,7 @@ impl Session {
         }
         self.send("354 End data with <CR><LF>.<CR><LF>\r\n").await?;
 
-        let max = self.store.cfg.max_message_size;
+        let max = self.registry.cfg().max_message_size;
         let mut raw: Vec<u8> = Vec::new();
         let mut too_big = false;
         loop {
@@ -355,8 +376,16 @@ impl Session {
                 .map(|_| true);
         }
 
+        let store = match self.store.clone() {
+            Some(s) => s,
+            None => {
+                self.send("530 5.7.0 Authentication required\r\n").await?;
+                return Ok(true);
+            }
+        };
+
         match self.build_payload(&raw) {
-            Ok(payload) => match self.store.send_mail(payload).await {
+            Ok(payload) => match store.send_mail(payload).await {
                 Ok(emails) => {
                     let id = emails
                         .first()
@@ -393,9 +422,12 @@ impl Session {
         let from = msg.from().and_then(|l| l.first());
         let from_addr = from.and_then(|m| m.address()).unwrap_or("").to_string();
         let from_name = from.and_then(|m| m.name()).unwrap_or("").to_string();
-        let account = self
+        let store = self
             .store
-            .pick_account(&from_addr)
+            .as_ref()
+            .ok_or_else(|| "未认证".to_string())?;
+        let account = store
+            .pick_account(&self.mode, &from_addr)
             .ok_or_else(|| "没有可用的发件邮箱账号".to_string())?;
 
         let collect = |list: Option<mail_parser::AddressList>| -> Vec<String> {
@@ -505,7 +537,7 @@ impl Session {
         let mut send_type = String::new();
         let mut email_id = None;
         if let Some(irt) = msg.in_reply_to().and_then(|l| l.first()) {
-            if let Some(id) = self.store.find_reply_target(irt) {
+            if let Some(id) = store.find_reply_target(irt) {
                 send_type = "reply".to_string();
                 email_id = Some(id);
             }

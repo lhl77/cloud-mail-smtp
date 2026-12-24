@@ -3,8 +3,10 @@
 用 Rust 编写的 **IMAP / SMTP 桥接程序**：让 Thunderbird、Foxmail、Apple Mail（macOS / iOS）等标准邮件客户端，
 通过常规的 IMAP + SMTP 协议使用部署在 Cloudflare Workers 上的 [cloud-mail](https://github.com/maillab/cloud-mail)。
 
+- **账号透传**：客户端直接用 cloud-mail 账号邮箱 + 密码登录，不再单独设置桥接账号
+- **单邮箱 / 多邮箱文件夹**：用户名 `user@example.com*` 只登录该单个邮箱；`user@example.com` 则按“文件夹”展示账号下的全部邮箱
 - **下载即用**：单文件静态二进制（musl），无运行时依赖；同包附带 `config.env.example`
-- **协议完整**：IMAP4rev1（`INBOX` / `Sent`、`FETCH` / `SEARCH` / `STORE` / `EXPUNGE` / `IDLE`）+ SMTP（465 隐式 TLS、587 STARTTLS）
+- **协议完整**：IMAP4rev1（`FETCH` / `SEARCH` / `STORE` / `EXPUNGE` / `IDLE`）+ SMTP（465 隐式 TLS、587 STARTTLS）
 - **不绕过 cloud-mail 限制**：发信走 `/api/email/send`，复用权限、发件次数、站内 / Cloudflare Email Sending / Resend 渠道
 - **无本地数据库**：实时翻译为 cloud-mail HTTP 接口，仅内存快照 + 少量本地状态文件
 
@@ -12,6 +14,7 @@
 
 - [快速开始](#快速开始)
 - [工作方式](#工作方式)
+- [登录与邮箱文件夹](#登录与邮箱文件夹)
 - [配置](#配置)
 - [客户端配置](#客户端配置)
 - [TLS 与 DNS](#tls-与-dns)
@@ -48,7 +51,7 @@ tar -xzf cloud-mail-smtp-v$VERSION-$TARGET.tar.gz     # 解压出 cloud-mail-smt
 chmod +x cloud-mail-smtp
 
 cp config.env.example config.env
-vi config.env     # 至少填 CLOUD_MAIL_BASE_URL、CLOUD_MAIL_EMAIL/PASSWORD、BRIDGE_PASSWORD
+vi config.env     # 一般只需填 CLOUD_MAIL_BASE_URL；登录用 cloud-mail 账号，无需在此配置
 
 ./cloud-mail-smtp   # 自动读取同目录下的 config.env
 ```
@@ -121,14 +124,12 @@ cloud-mail-smtp [-c, --config <FILE>] [-V, --version] [-h, --help]
 
 ### 配置项
 
+登录账号不在配置文件里：客户端直接使用 cloud-mail 账号邮箱 + 密码（见 [登录与邮箱文件夹](#登录与邮箱文件夹)）。
+
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
 | `CLOUD_MAIL_BASE_URL` | ✅ | cloud-mail 站点地址，如 `https://mail.example.com` |
-| `CLOUD_MAIL_EMAIL` + `CLOUD_MAIL_PASSWORD` | ✅（二选一） | 自动调用 `/api/login` 获取 JWT，401 时自动重新登录 |
-| `CLOUD_MAIL_TOKEN` | ✅（二选一） | 直接指定 JWT（站点开启 Turnstile 人机验证时用） |
-| `BRIDGE_PASSWORD` | ✅ | 客户端登录 IMAP/SMTP 使用的密码 |
-| `BRIDGE_USERNAME` |  | 客户端登录用户名；不填则任意用户名都可登录 |
-| `DEFAULT_FROM` |  | `From` 不是用户账号时的回退账号 |
+| `DEFAULT_FROM` |  | `From` 不是用户账号时的回退账号（单邮箱模式固定用该邮箱） |
 | `BRIDGE_DOMAIN` |  | 生成缺失 `Message-ID` 与问候语用；默认取站点主机名 |
 | `IMAP_ADDR` |  | IMAP 监听，默认 `:993`；有证书时为隐式 TLS，否则明文；置空禁用 |
 | `SMTP_ADDR` |  | SMTP 监听，默认 `:465`，同上 |
@@ -145,12 +146,40 @@ cloud-mail-smtp [-c, --config <FILE>] [-V, --version] [-h, --help]
 
 ```ini
 CLOUD_MAIL_BASE_URL=https://mail.example.com
-CLOUD_MAIL_EMAIL=admin@example.com
-CLOUD_MAIL_PASSWORD=your-password
-BRIDGE_USERNAME=bridge
-BRIDGE_PASSWORD=change-me-to-a-strong-password
 BRIDGE_DOMAIN=mail.example.com
 ```
+
+（登录用 cloud-mail 账号；其余均为可选）
+
+---
+
+## 登录与邮箱文件夹
+
+IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
+
+| 项 | 值 |
+| --- | --- |
+| 用户名 | cloud-mail 登录邮箱，如 `admin@example.com`；末尾加 `*` 为单邮箱模式 |
+| 密码 | cloud-mail 登录密码 |
+
+用户名格式会校验：必须是一个合法邮箱（`local@domain`，域名至少含 `.`），最多一个 `*` 且只能在末尾。
+
+### 两种模式
+
+| 登录名 | 模式 | 文件夹 |
+| --- | --- | --- |
+| `admin@example.com*` | 单邮箱 | `INBOX`、`Sent`（仅该邮箱） |
+| `admin@example.com` | 多邮箱（文件夹） | `INBOX`、`Sent`（全部邮箱聚合）<br>`admin@example.com`、`admin@example.com/Sent`<br>`alias@example.com`、`alias@example.com/Sent` …每个邮箱一组 |
+
+- 文件夹名为邮箱地址（分隔符 `/`），每个邮箱下有 `Sent` 子文件夹
+- 单邮箱模式下，`admin@example.com*` 对应的邮箱必须属于该账号，否则登录被拒
+- SMTP 发件时：单邮箱模式强制使用 `*` 前的邮箱（`From` 不一致会被改写成它）；
+  多邮箱模式优先用 `From` 对应的邮箱，否则 `DEFAULT_FROM`，再否则第一个邮箱
+- 同一账号的多个连接共享一份状态缓存（一个轮询器）；登录只在首次（或密码变更）时调用 `/api/login`，
+  不会因为客户端重连就把 Web 端登录 token 挤出（cloud-mail 每用户最多 10 个 token）
+
+> ⚠️ 若 cloud-mail 后台开启了「登录人机验证（Turnstile）」，`/api/login` 需要 `token`，
+> 桥接程序无法代为完成，这种站点需先关闭登录验证。
 
 ---
 
@@ -164,9 +193,9 @@ BRIDGE_DOMAIN=mail.example.com
 | Foxmail / 其他 | `imap.你的域名`，993，SSL/TLS | `smtp.你的域名`，465 或 587 | 普通密码 |
 | 本机调试 | `127.0.0.1:1143`（无证书时为明文） | `127.0.0.1:1250` | 普通密码 |
 
-- 用户名：填 `BRIDGE_USERNAME`（**不是** cloud-mail 账号邮箱）
-- 密码：填 `BRIDGE_PASSWORD`
-- 桥接程序面向的是 `CLOUD_MAIL_EMAIL` 那一个 cloud-mail 用户的**全部**邮箱账号（聚合在 `INBOX`）
+- 用户名：cloud-mail 登录邮箱（如 `admin@example.com`）；末尾加 `*` 则只用该单邮箱
+- 密码：cloud-mail 登录密码
+- 不加 `*` 时，LIST 里会看到 `INBOX` / `Sent`（聚合）以及每个邮箱的 `<地址>` / `<地址>/Sent` 文件夹
 
 ---
 
@@ -265,8 +294,9 @@ SUBMISSION_ADDR=:1587
 
 ### IMAP（`IMAP4rev1`）
 
-- 认证：`LOGIN`、`AUTHENTICATE PLAIN`、`AUTHENTICATE LOGIN`、`STARTTLS`
-- 邮箱：`INBOX`（当前用户**全部**账号的收件）、`Sent`（全部账号的发件）
+- 认证：`LOGIN`、`AUTHENTICATE PLAIN`、`AUTHENTICATE LOGIN`、`STARTTLS`（透传 cloud-mail 账号）
+- 邮箱：多邮箱模式下为 `INBOX` / `Sent`（聚合）+ 每个邮箱的 `<地址>` / `<地址>/Sent`；
+  单邮箱模式（用户名 `邮箱*`）下只有 `INBOX` / `Sent`
 - 指令：`CAPABILITY` / `NOOP` / `LOGOUT` / `ID` / `ENABLE` / `NAMESPACE` /
   `SELECT` / `EXAMINE` / `STATUS` / `LIST` / `LSUB` / `SUBSCRIBE` / `UNSUBSCRIBE` /
   `CHECK` / `CLOSE` / `EXPUNGE` / `FETCH` / `SEARCH` / `STORE` / `UID` / `IDLE`
@@ -294,29 +324,23 @@ SUBMISSION_ADDR=:1587
 
 ## 限制与注意事项
 
-1. **只有两个虚拟邮箱**：`INBOX`（全部账号收件）与 `Sent`（全部账号发件）。没有文件夹、服务端草稿、`APPEND`；
-   客户端“保存到草稿 / 移动到文件夹”会失败（通常退回本地草稿）。
+1. **文件夹是虚拟的**：文件夹对应 cloud-mail 的邮箱（账号）视图，没有新建 / 删除 / 重命名 / 移动 / `APPEND`；
+   服务端也没有草稿箱，客户端“保存到草稿 / 移动到文件夹”会失败（通常退回本地草稿）。
 2. **不是真正的推送**：靠 `POLL_INTERVAL`（默认 30s）轮询 `GET /api/email/list`；变化会通过 `IDLE` 立即推给客户端。
 3. **未读状态**：cloud-mail 只有“标记已读”（`PUT /api/email/read`），没有“标记未读”。清除 `\Seen` 只在本地生效
    （记在 `STATE_FILE`），Web 端仍显示已读。
 4. **星标**：映射到 `/api/star/add`、`/api/star/cancel`，与 Web 端一致。
 5. **删除是服务端删除**：`EXPUNGE` 调用 `DELETE /api/email/delete`。cloud-mail 默认软删（`isDel`）；若管理员开启
    “同步删除”，则是**永久删除**，Web 端也无法恢复。
-6. **发件人改写**：`From` 不属于当前用户时改写为 `DEFAULT_FROM`（或第一个账号）。cloud-mail 会拒绝他人身份发信
-   （`sendEmailNotCurUser`），无法绕过。
+6. **发件人改写**：单邮箱模式固定用 `邮箱*` 的邮箱；多邮箱模式按 `From` → `DEFAULT_FROM` → 第一个邮箱回退。
+   cloud-mail 会拒绝他人身份发信（`sendEmailNotCurUser`），无法绕过。
 7. **附件**：单封最多 10 个（cloud-mail 的 `attLimit`），超出时 SMTP 返回 `554`；内嵌图片（`cid:`）按普通附件呈现。
-8. **单套凭据**：`BRIDGE_USERNAME` / `BRIDGE_PASSWORD` 面向一个 cloud-mail 用户，其下多个邮箱别名聚合在一个 `INBOX`
-   （对应 cloud-mail 的 `allReceive=1`）。
-9. **序号规则**：IMAP 序号按 `emailId` 升序，UID 即 `emailId`，`UIDVALIDITY` 固定为 1。
-10. **已发送副本**：回复/发信时 cloud-mail 会自动记录 `Sent`（`type=1`），客户端无需 `APPEND`。
-
-### 多用户场景
-
-当前一个进程对应一个 cloud-mail 用户。需要服务多用户时：
-
-- **每人一个实例**：最简单，各实例独立端口 / 独立证书
-- **按登录用户名映射**：把 `BRIDGE_USERNAME` 改为“用户 → cloud-mail 凭据”的映射表，按登录用户名创建并复用各自的
-  `Store`；改造点集中在 `main.rs` 的会话分发与配置结构（`Store` 已是独立 `Arc<Store>`）
+8. **多用户**：同一进程可服务多个 cloud-mail 账号，按登录邮箱分别缓存各自的状态（登录透传）；
+   状态文件按全局唯一的 `emailId` 记录，多人共享一份 `STATE_FILE`。
+9. **轮询范围**：只轮询已被 `SELECT` / `STATUS` 打开过的文件夹，避免多邮箱时产生大量无谓请求。
+10. **序号规则**：IMAP 序号按 `emailId` 升序，UID 即 `emailId`，`UIDVALIDITY` 固定为 1。
+11. **已发送副本**：回复/发信时 cloud-mail 会自动记录 `Sent`（`type=1`），客户端无需 `APPEND`。
+12. **Turnstile**：站点开启登录人机验证时，`/api/login` 会要求 `token`，透传登录不可用，需先关闭登录验证。
 
 ---
 
@@ -324,9 +348,9 @@ SUBMISSION_ADDR=:1587
 
 | IMAP / SMTP 行为 | cloud-mail 接口 |
 | --- | --- |
-| 登录 | `POST /api/login`（或 `CLOUD_MAIL_TOKEN`） |
+| 登录（IMAP/SMTP 透传） | `POST /api/login`（用户名 = cloud-mail 邮箱；`邮箱*` 仅桥接层去掉 `*`） |
 | 邮箱账号列表 | `GET /api/account/list` |
-| `SELECT` / `STATUS` / `FETCH` / 轮询 | `GET /api/email/list`（`type`、`timeSort`、`emailId` 游标、`size≤50`、`full=1`、`allReceive=1`） |
+| `SELECT` / `STATUS` / `FETCH` / 轮询 | `GET /api/email/list`（`type`、`timeSort`、`emailId` 游标、`size≤50`、`full=1`；聚合文件夹 `allReceive=1`，单邮箱文件夹 `accountId=<id>&allReceive=0`） |
 | 标记已读 / `STORE +FLAGS (\Seen)` | `PUT /api/email/read` |
 | 星标 `\Flagged` | `POST /api/star/add`、`DELETE /api/star/cancel` |
 | `EXPUNGE` / `CLOSE` | `DELETE /api/email/delete` |
@@ -383,15 +407,14 @@ scripts/       build-dist.sh（本地打包 dist/）
 # 1) 启动 mock cloud-mail（模拟 /api/login、/api/email/list、/api/email/send 等）
 python3 dev/cm_mock.py 8899 &
 
-# 2) 以明文模式启动桥接程序
+# 2) 以明文模式启动桥接程序（无需配置任何账号密码）
 env CLOUD_MAIL_BASE_URL=http://127.0.0.1:8899 \
-    CLOUD_MAIL_EMAIL=admin@example.com CLOUD_MAIL_PASSWORD=secret \
-    BRIDGE_USERNAME=bridge BRIDGE_PASSWORD=s3cret \
+    BRIDGE_DOMAIN=mail.example.com \
     IMAP_ADDR=:1143 SMTP_ADDR= SUBMISSION_ADDR=:1250 \
     POLL_INTERVAL=5s STATE_FILE=/tmp/cm-smtp-state.json \
     ./target/debug/cloud-mail-smtp &
 
-# 3) IMAP 全流程 / IDLE / SMTP 发信 / 附件 / 回复语义
+# 3) 以 mock 账号 admin@example.com / secret 登录：IMAP 全流程、多邮箱文件夹、单邮箱、SMTP、IDLE
 python3 dev/e2e_test.py 1143 1250
 
 # 4) 标准库 imaplib / smtplib 兼容性冒烟（需桥接程序带证书启动，见脚本头部注释）

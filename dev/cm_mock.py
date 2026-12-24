@@ -59,6 +59,14 @@ STATE = {
             "recipient": json.dumps([{"address": "carol@ext.com", "name": ""}]),
             "cc": "[]", "bcc": "[]", "attList": [],
         },
+        {
+            "emailId": 4, "sendEmail": "dave@ext.com", "name": "Dave", "toEmail": "alias@example.com",
+            "toName": "alias", "accountId": 2, "userId": 1, "subject": "Alias mail",
+            "text": "alias body", "content": "<div>alias body</div>", "type": 0, "status": 2,
+            "unread": 0, "isDel": 0, "isStar": 0, "createTime": "2026-12-23 08:00:00",
+            "messageId": "<msg4@ext.com>", "inReplyTo": "", "relation": "",
+            "cc": "[]", "bcc": "[]", "attList": [],
+        },
     ],
     "atts": {"attachments/report.txt": b"report body\n"},
     "stars": set((3,)),
@@ -140,7 +148,13 @@ class Handler(BaseHTTPRequestHandler):
                 asc = q.get("timeSort", "0") == "1"
                 size = min(int(q.get("size", "50")), 50)
                 full = q.get("full", "0") == "1"
-                rows = [e for e in STATE["emails"] if e["type"] == kind and e["isDel"] == 0]
+                all_receive = q.get("allReceive", "1") == "1"
+                account_id = int(q.get("accountId", "0") or 0)
+                rows = [
+                    e for e in STATE["emails"]
+                    if e["type"] == kind and e["isDel"] == 0
+                    and (all_receive or e["accountId"] == account_id)
+                ]
                 total = len(rows)
                 if cursor:
                     rows = [e for e in rows if (e["emailId"] > cursor if asc else e["emailId"] < cursor)]
@@ -167,7 +181,9 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         body = self._read_body()
         if u.path == "/api/login":
-            if body.get("email") == "admin@example.com" and body.get("password") == "secret":
+            # 透传登录：接受几个测试账号（extra@example.com 故意不是任何邮箱账号，用于测单邮箱模式报错）
+            login_users = {"admin@example.com", "alias@example.com", "extra@example.com"}
+            if body.get("email") in login_users and body.get("password") == "secret":
                 return self._json(ok({"token": "mock-jwt-token"}))
             return self._json({"code": 400, "message": "账号或密码错误", "data": None})
         if not self._auth_ok():

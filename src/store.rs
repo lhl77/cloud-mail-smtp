@@ -1,4 +1,12 @@
-//! 状态层：邮箱账号、邮件快照缓存、轮询同步、本地标志（未读覆盖 / 星标 / 删除）与渲染缓存。
+//! 状态层：一个 cloud-mail 用户（登录账号）的邮箱账号、邮件快照缓存、
+//! 轮询同步、本地标志（未读覆盖 / 星标 / 删除）与渲染缓存。
+//!
+//! 文件夹（目录）映射由登录模式 `LoginMode` 决定：
+//! - `LoginMode::Multi`（登录名 `user@example.com`）：
+//!   - `INBOX` / `Sent`：全部邮箱聚合（cloud-mail `allReceive=1`）
+//!   - `<邮箱地址>` / `<邮箱地址>/Sent`：单个邮箱（cloud-mail `accountId=<id>` + `allReceive=0`）
+//! - `LoginMode::Single("user@example.com")`（登录名 `user@example.com*`）：
+//!   - 只暴露该邮箱的 `INBOX` / `Sent`
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -13,34 +21,14 @@ use crate::config::Config;
 use crate::mime::{self, AttData, AttMeta, Rendered};
 use crate::model::{Account, EmailItem};
 
-/// 桥接程序向 IMAP 暴露的虚拟邮箱。
+/// 邮箱类型（对应 cloud-mail `email.type`：0 收件，1 发件）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MailboxKind {
-    /// 收件箱：聚合用户全部账号的收件（allReceive=1, type=0）
     Inbox,
-    /// 已发送：聚合用户全部账号的发件（allReceive=1, type=1）
     Sent,
 }
 
 impl MailboxKind {
-    pub fn name(&self) -> &'static str {
-        match self {
-            MailboxKind::Inbox => "INBOX",
-            MailboxKind::Sent => "Sent",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<MailboxKind> {
-        let n = name.trim();
-        if n.eq_ignore_ascii_case("INBOX") {
-            Some(MailboxKind::Inbox)
-        } else if n.eq_ignore_ascii_case("Sent") || n.eq_ignore_ascii_case("Sent Items") {
-            Some(MailboxKind::Sent)
-        } else {
-            None
-        }
-    }
-
     /// cloud-mail `email.type`：0 收件，1 发件
     pub fn kind(&self) -> i32 {
         match self {
@@ -49,9 +37,36 @@ impl MailboxKind {
         }
     }
 
-    pub fn all() -> [MailboxKind; 2] {
-        [MailboxKind::Inbox, MailboxKind::Sent]
+    pub fn name(&self) -> &'static str {
+        match self {
+            MailboxKind::Inbox => "INBOX",
+            MailboxKind::Sent => "Sent",
+        }
     }
+}
+
+/// 快照键：邮箱类型 + 账号过滤（`None` = 聚合全部账号，`Some(id)` = 单个邮箱）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FolderKey {
+    pub kind: MailboxKind,
+    pub account_id: Option<u64>,
+}
+
+/// 对客户端可见的 IMAP 文件夹。
+#[derive(Debug, Clone)]
+pub struct Folder {
+    /// IMAP 文件夹名（如 `INBOX`、`admin@example.com`、`admin@example.com/Sent`）
+    pub name: String,
+    pub key: FolderKey,
+}
+
+/// 登录模式，由 IMAP/SMTP 登录用户名决定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginMode {
+    /// `user@example.com`：多邮箱，按文件夹形式展示每个邮箱
+    Multi,
+    /// `user@example.com*`：只登录该单个邮箱（小写邮箱地址）
+    Single(String),
 }
 
 /// 邮箱快照。
@@ -64,8 +79,9 @@ pub struct Snapshot {
 }
 
 /// 本地标志（cloud-mail 没有“标记未读”接口，只能本地覆盖）。
+/// 多个用户的 Store 共享同一份（按全局唯一的 emailId 索引），由 Registry 统一持有。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct LocalFlags {
+pub struct LocalFlags {
     /// 本地强制未读的 emailId（Web 端已读但 IMAP 端标记为未读）
     #[serde(default)]
     unread: HashSet<u64>,
@@ -77,6 +93,16 @@ struct LocalFlags {
 }
 
 impl LocalFlags {
+    pub fn load(path: &Path) -> LocalFlags {
+        if path.as_os_str().is_empty() {
+            return LocalFlags::default();
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<LocalFlags>(&bytes).unwrap_or_default(),
+            Err(_) => LocalFlags::default(),
+        }
+    }
+
     fn save(&self, cfg: &Config) {
         if cfg.state_file.as_os_str().is_empty() {
             return;
@@ -99,24 +125,15 @@ impl LocalFlags {
             Err(e) => warn!("序列化状态失败: {}", e),
         }
     }
-
-    fn load(path: &Path) -> LocalFlags {
-        if path.as_os_str().is_empty() {
-            return LocalFlags::default();
-        }
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice::<LocalFlags>(&bytes).unwrap_or_default(),
-            Err(_) => LocalFlags::default(),
-        }
-    }
 }
 
+/// 一个 cloud-mail 用户的共享状态（同一用户的多个连接复用同一份）。
 pub struct Store {
     pub cfg: Config,
     pub api: Arc<ApiClient>,
     accounts: RwLock<Vec<Account>>,
-    snapshots: RwLock<HashMap<MailboxKind, Arc<Snapshot>>>,
-    local: Mutex<LocalFlags>,
+    snapshots: RwLock<HashMap<FolderKey, Arc<Snapshot>>>,
+    local: Arc<Mutex<LocalFlags>>,
     /// 完整渲染缓存（含附件内容，用于 FETCH BODY[]）
     rendered: Mutex<HashMap<u64, Arc<Rendered>>>,
     /// 轻量渲染缓存（不含附件内容，用于 ENVELOPE/BODYSTRUCTURE/RFC822.SIZE）
@@ -127,14 +144,14 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn new(cfg: Config) -> Arc<Self> {
-        let api = ApiClient::new(
-            &cfg.base_url,
-            cfg.token.clone(),
-            cfg.login_email.clone(),
-            cfg.login_password.clone(),
-        );
-        let local = LocalFlags::load(&cfg.state_file);
+    /// 创建用户的共享状态。`token` 由调用方通过 `/api/login` 拿到后用 `api.set_token()` 写入。
+    pub fn new(
+        cfg: Config,
+        email: &str,
+        password: &str,
+        local: Arc<Mutex<LocalFlags>>,
+    ) -> Arc<Self> {
+        let api = ApiClient::new(&cfg.base_url, email, password);
         let r2_domain = cfg.r2_domain.clone();
         let (notify, _rx) = tokio::sync::watch::channel(0u64);
         Arc::new(Store {
@@ -142,7 +159,7 @@ impl Store {
             api,
             accounts: RwLock::new(Vec::new()),
             snapshots: RwLock::new(HashMap::new()),
-            local: Mutex::new(local),
+            local,
             rendered: Mutex::new(HashMap::new()),
             meta: Mutex::new(HashMap::new()),
             notify,
@@ -151,21 +168,20 @@ impl Store {
         })
     }
 
-    /// 初始化：加载账号、站点配置与两个邮箱快照。
+    /// 初始化：加载账号列表与站点配置（快照按需拉取，避免多邮箱时无谓请求）。
     pub async fn init(self: &Arc<Self>) -> anyhow::Result<()> {
-        let accounts = self.api.accounts().await.map_err(|e| {
-            anyhow::anyhow!(
-                "拉取邮箱账号失败: {}（若站点开启登录人机验证，请改用 CLOUD_MAIL_TOKEN）",
-                e
-            )
-        })?;
+        let accounts = self
+            .api
+            .accounts()
+            .await
+            .map_err(|e| anyhow::anyhow!("拉取邮箱账号失败: {}", e))?;
         info!("已加载 {} 个邮箱账号", accounts.len());
         for a in &accounts {
             debug!("  account {} -> {}", a.account_id, a.email);
         }
         *self.accounts.write().unwrap() = accounts;
 
-        // r2Domain（公开配置，失败不影响启动）
+        // r2Domain（公开配置，失败不影响使用）
         if self.r2_domain.read().unwrap().is_none() {
             match self.api.website_config().await {
                 Ok(v) => {
@@ -178,13 +194,6 @@ impl Store {
                 Err(e) => warn!("读取 websiteConfig 失败（附件将使用站点自身地址）: {}", e),
             }
         }
-
-        for mb in MailboxKind::all() {
-            match self.refresh_mailbox(mb, true).await {
-                Ok(_) => {}
-                Err(e) => warn!("初始化 {} 快照失败: {}", mb.name(), e),
-            }
-        }
         Ok(())
     }
 
@@ -194,11 +203,33 @@ impl Store {
         self.accounts.read().unwrap().clone()
     }
 
-    /// 根据 From 地址选择发件账号：先精确匹配账号；否则用 DEFAULT_FROM；再否则用第一个账号。
-    pub fn pick_account(&self, from: &str) -> Option<Account> {
+    /// 判断地址是否属于当前用户的邮箱账号。
+    pub fn has_account(&self, email: &str) -> bool {
+        let e = email.trim().to_ascii_lowercase();
+        self.accounts
+            .read()
+            .unwrap()
+            .iter()
+            .any(|a| a.email.to_ascii_lowercase() == e)
+    }
+
+    pub fn is_own_account(&self, email: &str) -> bool {
+        self.has_account(email)
+    }
+
+    /// 选择发件账号：
+    /// - 单邮箱模式（登录名 `邮箱*`）：只能使用该邮箱
+    /// - 多邮箱模式：先精确匹配 From；否则用 DEFAULT_FROM；再否则用第一个账号
+    pub fn pick_account(&self, mode: &LoginMode, from: &str) -> Option<Account> {
         let accounts = self.accounts();
         if accounts.is_empty() {
             return None;
+        }
+        if let LoginMode::Single(addr) = mode {
+            let a = addr.to_ascii_lowercase();
+            return accounts
+                .into_iter()
+                .find(|x| x.email.to_ascii_lowercase() == a);
         }
         let from_lc = from.trim().to_ascii_lowercase();
         if !from_lc.is_empty() {
@@ -218,29 +249,99 @@ impl Store {
         accounts.first().cloned()
     }
 
-    /// 判断地址是否属于当前用户的邮箱账号。
-    pub fn is_own_account(&self, email: &str) -> bool {
-        let e = email.trim().to_ascii_lowercase();
-        self.accounts
-            .read()
-            .unwrap()
-            .iter()
-            .any(|a| a.email.to_ascii_lowercase() == e)
+    // ---------- 文件夹 ----------
+
+    /// 当前登录模式下对客户端可见的文件夹列表。
+    pub fn folders(&self, mode: &LoginMode) -> Vec<Folder> {
+        let mut out = Vec::new();
+        match mode {
+            LoginMode::Single(addr) => {
+                if let Some(a) = self
+                    .accounts()
+                    .iter()
+                    .find(|a| a.email.eq_ignore_ascii_case(addr))
+                {
+                    out.push(Folder {
+                        name: "INBOX".to_string(),
+                        key: FolderKey {
+                            kind: MailboxKind::Inbox,
+                            account_id: Some(a.account_id),
+                        },
+                    });
+                    out.push(Folder {
+                        name: "Sent".to_string(),
+                        key: FolderKey {
+                            kind: MailboxKind::Sent,
+                            account_id: Some(a.account_id),
+                        },
+                    });
+                }
+            }
+            LoginMode::Multi => {
+                // 聚合视图
+                out.push(Folder {
+                    name: "INBOX".to_string(),
+                    key: FolderKey {
+                        kind: MailboxKind::Inbox,
+                        account_id: None,
+                    },
+                });
+                out.push(Folder {
+                    name: "Sent".to_string(),
+                    key: FolderKey {
+                        kind: MailboxKind::Sent,
+                        account_id: None,
+                    },
+                });
+                // 每个邮箱一个文件夹（`<地址>` 收件 + `<地址>/Sent` 发件）
+                let mut accs = self.accounts();
+                accs.sort_by_key(|a| a.account_id);
+                for a in accs {
+                    let e = a.email.trim().to_string();
+                    if e.is_empty() {
+                        continue;
+                    }
+                    out.push(Folder {
+                        name: e.clone(),
+                        key: FolderKey {
+                            kind: MailboxKind::Inbox,
+                            account_id: Some(a.account_id),
+                        },
+                    });
+                    out.push(Folder {
+                        name: format!("{}/Sent", e),
+                        key: FolderKey {
+                            kind: MailboxKind::Sent,
+                            account_id: Some(a.account_id),
+                        },
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// 按名称查找文件夹（大小写不敏感）。
+    pub fn find_folder(&self, mode: &LoginMode, name: &str) -> Option<Folder> {
+        let n = name.trim();
+        self.folders(mode)
+            .into_iter()
+            .find(|f| f.name.eq_ignore_ascii_case(n))
     }
 
     // ---------- 快照 ----------
 
-    pub fn snapshot(&self, mb: MailboxKind) -> Option<Arc<Snapshot>> {
-        self.snapshots.read().unwrap().get(&mb).cloned()
+    pub fn snapshot(&self, key: FolderKey) -> Option<Arc<Snapshot>> {
+        self.snapshots.read().unwrap().get(&key).cloned()
     }
 
     /// 取快照（没有则先刷新）。
-    pub async fn ensure_snapshot(&self, mb: MailboxKind) -> Result<Arc<Snapshot>, ApiError> {
-        if let Some(s) = self.snapshot(mb) {
+    pub async fn ensure_snapshot(&self, key: FolderKey) -> Result<Arc<Snapshot>, ApiError> {
+        if let Some(s) = self.snapshot(key) {
             return Ok(s);
         }
-        self.refresh_mailbox(mb, true).await?;
-        Ok(self.snapshot(mb).unwrap_or_else(|| {
+        self.refresh_mailbox(key, true).await?;
+        Ok(self.snapshot(key).unwrap_or_else(|| {
             Arc::new(Snapshot {
                 items: Vec::new(),
                 total: 0,
@@ -249,15 +350,11 @@ impl Store {
         }))
     }
 
-    /// 刷新某个邮箱快照。返回是否有变化（新增/删除/标志变化）。
-    pub async fn refresh_mailbox(
-        &self,
-        mb: MailboxKind,
-        full: bool,
-    ) -> Result<bool, ApiError> {
+    /// 刷新某个文件夹的快照。返回是否有变化（新增/删除/标志变化）。
+    pub async fn refresh_mailbox(&self, key: FolderKey, full: bool) -> Result<bool, ApiError> {
         let _guard = self.refresh_lock.lock().await;
 
-        let prev = self.snapshot(mb);
+        let prev = self.snapshot(key);
         let mut items: Vec<EmailItem> = prev
             .as_ref()
             .map(|s| s.items.clone())
@@ -266,21 +363,14 @@ impl Store {
         let mut total: u64;
 
         if full || items.is_empty() {
-            let (all, t) = self.fetch_all(mb).await?;
+            let (all, t) = self.fetch_all(key).await?;
             items = all;
             total = t;
         } else {
             // 1) 同步最新一页：刷新已读/星标等标志变化，并获取 total
             let newest = self
                 .api
-                .email_list(&EmailQuery {
-                    kind: mb.kind(),
-                    time_sort: 0,
-                    email_id: 0,
-                    size: 50,
-                    full: true,
-                    ..Default::default()
-                })
+                .email_list(&self.query(key, 0, 50, 0))
                 .await?;
             total = newest.total;
             for it in newest.list {
@@ -291,17 +381,7 @@ impl Store {
             if total > items.len() as u64 {
                 let mut cursor = items.last().map(|i| i.email_id).unwrap_or(0);
                 for _ in 0..20 {
-                    let resp = self
-                        .api
-                        .email_list(&EmailQuery {
-                            kind: mb.kind(),
-                            time_sort: 1,
-                            email_id: cursor,
-                            size: 50,
-                            full: true,
-                            ..Default::default()
-                        })
-                        .await?;
+                    let resp = self.api.email_list(&self.query(key, cursor, 50, 1)).await?;
                     let n = resp.list.len();
                     if n == 0 {
                         break;
@@ -318,7 +398,7 @@ impl Store {
 
             // 3) 数量对不上（例如 Web 端删除了旧邮件）→ 全量重建
             if total != items.len() as u64 {
-                let (all, t) = self.fetch_all(mb).await?;
+                let (all, t) = self.fetch_all(key).await?;
                 items = all;
                 total = t;
             }
@@ -338,27 +418,30 @@ impl Store {
             Some(p) => snapshot_changed(p, &new_snap),
         };
 
-        self.snapshots.write().unwrap().insert(mb, new_snap);
+        self.snapshots.write().unwrap().insert(key, new_snap);
         Ok(changed)
     }
 
-    /// 全量拉取某邮箱全部邮件（50 封一页，desc 游标分页），返回 `(列表, total)`。
-    async fn fetch_all(&self, mb: MailboxKind) -> Result<(Vec<EmailItem>, u64), ApiError> {
+    /// 构造列表查询：`account_id = None` 时聚合全部账号（allReceive=1）。
+    fn query(&self, key: FolderKey, email_id: u64, size: u32, time_sort: i32) -> EmailQuery {
+        EmailQuery {
+            kind: key.kind.kind(),
+            account_id: key.account_id,
+            time_sort,
+            email_id,
+            size,
+            full: true,
+            ..Default::default()
+        }
+    }
+
+    /// 全量拉取某文件夹全部邮件（50 封一页，desc 游标分页），返回 `(列表, total)`。
+    async fn fetch_all(&self, key: FolderKey) -> Result<(Vec<EmailItem>, u64), ApiError> {
         let mut all: Vec<EmailItem> = Vec::new();
         let mut cursor: u64 = 0;
         let mut total: u64 = 0;
         for _ in 0..200 {
-            let resp = self
-                .api
-                .email_list(&EmailQuery {
-                    kind: mb.kind(),
-                    time_sort: 0,
-                    email_id: cursor,
-                    size: 50,
-                    full: true,
-                    ..Default::default()
-                })
-                .await?;
+            let resp = self.api.email_list(&self.query(key, cursor, 50, 0)).await?;
             total = resp.total;
             if resp.list.is_empty() {
                 break;
@@ -376,13 +459,9 @@ impl Store {
 
     // ---------- 标志 ----------
 
-    fn is_deleted_local(&self, id: u64) -> bool {
-        self.local.lock().unwrap().deleted.contains(&id)
-    }
-
     /// 是否已被当前进程标记为 `\Deleted`（尚未 EXPUNGE）。
     pub fn is_deleted(&self, id: u64) -> bool {
-        self.is_deleted_local(id)
+        self.local.lock().unwrap().deleted.contains(&id)
     }
 
     pub fn is_seen(&self, item: &EmailItem) -> bool {
@@ -613,23 +692,21 @@ impl Store {
             return None;
         }
         let map = self.snapshots.read().unwrap();
-        for mb in MailboxKind::all() {
-            if let Some(snap) = map.get(&mb) {
-                // 从新到旧找
-                if let Some(it) = snap
-                    .items
-                    .iter()
-                    .rev()
-                    .find(|i| i.msgid_keys().iter().any(|k| k == &key))
-                {
-                    return Some(it.email_id);
-                }
+        for snap in map.values() {
+            // 从新到旧找
+            if let Some(it) = snap
+                .items
+                .iter()
+                .rev()
+                .find(|i| i.msgid_keys().iter().any(|k| k == &key))
+            {
+                return Some(it.email_id);
             }
         }
         None
     }
 
-    /// 调用 `/api/email/send` 发信，随后触发快照刷新与通知。
+    /// 调用 `/api/email/send` 发信，随后触发已缓存快照的刷新与通知。
     pub async fn send_mail(
         self: &Arc<Self>,
         payload: SendPayload,
@@ -638,9 +715,10 @@ impl Store {
         self.signal();
         let me = self.clone();
         tokio::spawn(async move {
-            for mb in MailboxKind::all() {
-                if let Err(e) = me.refresh_mailbox(mb, false).await {
-                    debug!("发信后刷新 {} 失败: {}", mb.name(), e);
+            let keys: Vec<FolderKey> = me.snapshots.read().unwrap().keys().copied().collect();
+            for key in keys {
+                if let Err(e) = me.refresh_mailbox(key, false).await {
+                    debug!("发信后刷新 {} 失败: {}", key.kind.name(), e);
                 }
             }
             me.signal();
@@ -659,7 +737,8 @@ impl Store {
         self.notify.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    /// 启动后台轮询任务（每 N 次做一次全量刷新）。
+    /// 启动后台轮询任务。
+    /// 只轮询已经有快照（被 SELECT / STATUS 打开过）的文件夹，避免多邮箱时产生大量无谓请求。
     pub fn spawn_poller(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let me = self.clone();
         tokio::spawn(async move {
@@ -671,14 +750,16 @@ impl Store {
                 iv.tick().await;
                 tick += 1;
                 let full = tick % 10 == 0;
-                for mb in MailboxKind::all() {
-                    match me.refresh_mailbox(mb, full).await {
+                let keys: Vec<FolderKey> =
+                    me.snapshots.read().unwrap().keys().copied().collect();
+                for key in keys {
+                    match me.refresh_mailbox(key, full).await {
                         Ok(true) => {
-                            debug!("轮询发现 {} 有变化", mb.name());
+                            debug!("轮询发现 {} 有变化", key.kind.name());
                             me.signal();
                         }
                         Ok(false) => {}
-                        Err(e) => warn!("轮询 {} 失败: {}", mb.name(), e),
+                        Err(e) => warn!("轮询 {} 失败: {}", key.kind.name(), e),
                     }
                 }
             }

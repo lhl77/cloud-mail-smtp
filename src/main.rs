@@ -10,6 +10,7 @@ mod imap;
 mod mime;
 mod model;
 mod net;
+mod registry;
 mod smtp;
 mod store;
 mod util;
@@ -25,7 +26,7 @@ use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
-use crate::store::Store;
+use crate::registry::Registry;
 
 /// 监听类型。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,18 +207,15 @@ async fn run(env_file: Option<PathBuf>) -> anyhow::Result<()> {
         targets.push((a.clone(), Kind::Smtp, false));
     }
 
-    let store = Store::new(cfg.clone());
-    store.init().await?;
-    info!("初始化完成，等待客户端连接");
-
-    let _poller = store.spawn_poller();
+    let registry = Registry::new(cfg.clone());
+    info!("初始化完成，等待客户端连接（登录请使用 cloud-mail 账号邮箱与密码）");
 
     let mut handles = Vec::new();
     for (addr, kind, implicit) in targets {
-        let store = store.clone();
+        let registry = registry.clone();
         let tls = tls.clone();
         handles.push(tokio::spawn(async move {
-            listen(addr, store, tls, kind, implicit).await;
+            listen(addr, registry, tls, kind, implicit).await;
         }));
     }
 
@@ -233,7 +231,7 @@ async fn run(env_file: Option<PathBuf>) -> anyhow::Result<()> {
 /// 监听某个地址并循环 accept。`implicit` 为 true 时由监听层完成 TLS 握手。
 async fn listen(
     addr: String,
-    store: Arc<Store>,
+    registry: Arc<Registry>,
     tls: Option<TlsAcceptor>,
     kind: Kind,
     implicit: bool,
@@ -263,10 +261,10 @@ async fn listen(
             }
         };
         let _ = sock.set_nodelay(true);
-        let store = store.clone();
+        let registry = registry.clone();
         let tls = tls.clone();
         tokio::spawn(async move {
-            handle_conn(sock, peer, store, tls, kind, implicit).await;
+            handle_conn(sock, peer, registry, tls, kind, implicit).await;
         });
     }
 }
@@ -274,7 +272,7 @@ async fn listen(
 async fn handle_conn(
     sock: TcpStream,
     peer: SocketAddr,
-    store: Arc<Store>,
+    registry: Arc<Registry>,
     tls: Option<TlsAcceptor>,
     kind: Kind,
     implicit: bool,
@@ -290,15 +288,15 @@ async fn handle_conn(
         };
         match acceptor.accept(sock).await {
             Ok(stream) => match kind {
-                Kind::Imap => imap::serve(Box::new(stream), store, tls, true).await,
-                Kind::Smtp => smtp::serve(Box::new(stream), store, tls, true).await,
+                Kind::Imap => imap::serve(Box::new(stream), registry, tls, true).await,
+                Kind::Smtp => smtp::serve(Box::new(stream), registry, tls, true).await,
             },
             Err(e) => debug!("{} TLS 握手失败: {}", peer, e),
         }
     } else {
         match kind {
-            Kind::Imap => imap::serve(Box::new(sock), store, tls, false).await,
-            Kind::Smtp => smtp::serve(Box::new(sock), store, tls, false).await,
+            Kind::Imap => imap::serve(Box::new(sock), registry, tls, false).await,
+            Kind::Smtp => smtp::serve(Box::new(sock), registry, tls, false).await,
         }
     }
 }

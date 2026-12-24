@@ -1,4 +1,6 @@
 //! 配置：全部来自环境变量（可配合 docker env-file / systemd EnvironmentFile）。
+//!
+//! 注意：IMAP/SMTP 的登录账号密码不再由配置指定，而是透传 cloud-mail 账号的邮箱与密码。
 
 use std::env;
 use std::path::PathBuf;
@@ -15,16 +17,8 @@ pub struct TlsPaths {
 pub struct Config {
     /// cloud-mail 站点地址，例如 `https://mail.example.com`
     pub base_url: String,
-    /// 自动登录用的邮箱与密码（POST /api/login）
-    pub login_email: Option<String>,
-    pub login_password: Option<String>,
-    /// 直接指定 JWT（当站点开启登录人机验证时使用），与自动登录二选一
-    pub token: Option<String>,
     /// 域名：用于生成 Message-ID、IMAP/SMTP 问候语
     pub bridge_domain: String,
-    /// 客户端登录桥接程序使用的用户名 / 密码
-    pub bridge_username: Option<String>,
-    pub bridge_password: String,
     /// 发件 From 不在用户账号列表时，回退使用的邮箱地址
     pub default_from: Option<String>,
     /// TLS 证书；不配置则所有监听均为明文（用于本机测试 / 上游 TLS 终止代理）
@@ -103,21 +97,6 @@ impl Config {
             .ok_or("缺少 CLOUD_MAIL_BASE_URL（例如 https://mail.example.com）")?;
         let base_url = base_url.trim_end_matches('/').to_string();
 
-        let token = env_opt("CLOUD_MAIL_TOKEN");
-        let login_email = env_opt("CLOUD_MAIL_EMAIL").or_else(|| env_opt("CLOUD_MAIL_USERNAME"));
-        let login_password = env_opt("CLOUD_MAIL_PASSWORD");
-
-        if token.is_none() && (login_email.is_none() || login_password.is_none()) {
-            return Err(
-                "需要提供 CLOUD_MAIL_TOKEN，或同时提供 CLOUD_MAIL_EMAIL 与 CLOUD_MAIL_PASSWORD".into(),
-            );
-        }
-
-        let bridge_password = env_opt("BRIDGE_PASSWORD")
-            .or_else(|| login_password.clone())
-            .ok_or("缺少 BRIDGE_PASSWORD（客户端登录 IMAP/SMTP 使用的密码）")?;
-        let bridge_username = env_opt("BRIDGE_USERNAME").or_else(|| env_opt("BRIDGE_USER"));
-
         let bridge_domain = env_opt("BRIDGE_DOMAIN")
             .or_else(|| {
                 // 从 baseUrl 推断主机名
@@ -159,12 +138,7 @@ impl Config {
 
         Ok(Config {
             base_url,
-            login_email,
-            login_password,
-            token,
             bridge_domain,
-            bridge_username,
-            bridge_password,
             default_from: env_opt("DEFAULT_FROM"),
             tls,
             imap_addr,
@@ -185,12 +159,7 @@ impl Config {
     pub fn for_test(base_url: &str) -> Config {
         Config {
             base_url: base_url.trim_end_matches('/').to_string(),
-            login_email: Some("admin@example.com".into()),
-            login_password: Some("password".into()),
-            token: None,
             bridge_domain: "mail.example.com".into(),
-            bridge_username: Some("bridge".into()),
-            bridge_password: "bridge-pass".into(),
             default_from: None,
             tls: None,
             imap_addr: None,
