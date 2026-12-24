@@ -1114,6 +1114,9 @@ impl Store {
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             iv.tick().await; // 第一次 tick 立即返回，跳过
             let mut tick: u64 = 0;
+            // 每个文件夹最近一次全量拉取的时间（用于 FULL_SYNC_INTERVAL 的整表同步）。
+            // 首次见到某个文件夹时视为刚全量过（快照本来就是 ensure_snapshot 全量拉的）。
+            let mut last_full: HashMap<FolderKey, tokio::time::Instant> = HashMap::new();
             loop {
                 iv.tick().await;
                 tick += 1;
@@ -1128,7 +1131,18 @@ impl Store {
                         .snapshot(key)
                         .map(|s| s.items.len() <= 200)
                         .unwrap_or(true);
-                    let key_full = reconcile && small;
+                    let now = tokio::time::Instant::now();
+                    let daily_due = me.cfg.full_sync_interval > Duration::ZERO
+                        && match last_full.get(&key) {
+                            Some(t) => now.duration_since(*t) >= me.cfg.full_sync_interval,
+                            None => false,
+                        };
+                    if !last_full.contains_key(&key) {
+                        last_full.insert(key, now);
+                    }
+                    // FULL_SYNC_INTERVAL（默认 24h）到期：大文件夹也整表重拉，
+                    // 保证与 cloud-mail 完全一致（网页端删除/旧邮件标志变化都能同步回来）。
+                    let key_full = (reconcile && small) || daily_due;
                     // 发件文件夹没有增量接口（/email/latest 只支持收件），且变化少
                     // （自己发信后另有主动刷新）：每 5 个周期查一次即可。
                     if key.kind == MailboxKind::Sent && !key_full && !reconcile && tick % 5 != 0 {
@@ -1141,11 +1155,18 @@ impl Store {
                         me.refresh_mailbox(key, key_full).await
                     };
                     match res {
-                        Ok(true) => {
-                            debug!("轮询发现 {} 有变化", key.kind.name());
-                            me.signal();
+                        Ok(changed) => {
+                            if key_full {
+                                last_full.insert(key, tokio::time::Instant::now());
+                                if daily_due {
+                                    info!("{} 每日全量同步完成", key.kind.name());
+                                }
+                            }
+                            if changed {
+                                debug!("轮询发现 {} 有变化", key.kind.name());
+                                me.signal();
+                            }
                         }
-                        Ok(false) => {}
                         Err(e) => {
                             warn!("轮询 {} 失败: {}", key.kind.name(), e);
                             errs += 1;

@@ -148,6 +148,7 @@ cloud-mail-smtp [-c, --config <FILE>] [--no-config] [-V, --version] [-h, --help]
 | `TLS_CERT` / `TLS_KEY` |  | PEM 证书与私钥路径；不填则所有监听为明文 |
 | `POLL_INTERVAL` |  | 轮询 cloud-mail 新邮件的间隔，默认 `60s`（内部最小 5s）；
 若 D1 配额紧张可调到 `2m`～`5m` |
+| `FULL_SYNC_INTERVAL` |  | 全量同步间隔，默认 `24h`：到期后**大文件夹也整表重拉**（保证网页端删除/旧邮件标志变化都同步）；`0` 关闭；支持 `s/m/h/d` |
 | `MAX_MESSAGE_SIZE` |  | 单封邮件上限，默认 25MB |
 | `R2_DOMAIN` |  | 附件直链域名；不填自动读取 `/api/setting/websiteConfig` 的 `r2Domain` |
 | `RUST_LOG` |  | 日志级别，默认 `info` |
@@ -519,6 +520,9 @@ SUBMISSION_ADDR=:1587
       无新邮件时几乎零成本（因此轮询收件箱不再产生全表扫描）；
     - **定期完整核对**：每 10 个轮询周期（10 分钟）才做一次 `email/list` 核对，检测网页端删除与最近 50 封的
       标志变化；`Sent` 文件夹没有增量接口，每 5 个周期查一次（自己发信后另有主动刷新）；
+    - **每日全量同步**：`FULL_SYNC_INTERVAL`（默认 `24h`，`0` 关闭）到期后对**每个已打开过的文件夹整表重拉**
+      （大文件夹也重拉，约 3～5 秒/个大文件夹），保证与 cloud-mail 完全一致；刚启动/刚打开文件夹时
+      快照本来就是全量的，所以计时从首次见到该文件夹开始；
     - **`ENVELOPE` 直接用摘要渲染**：摘要里已有时间/主题/地址，不再为每封邮件发 `full=1`；
       缺的真实 Message-ID 用稳定的 `cloudmail.<emailId>@<域>` 代替（回复时仍能正确匹配 reply 语义）。
       实测 `FETCH 1:100 (UID FLAGS ENVELOPE)` 由 17 秒（100 次 full=1，每次都带全表 count）降到 **0.01 秒**；

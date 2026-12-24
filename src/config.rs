@@ -38,6 +38,8 @@ pub struct Config {
     pub submission_addr: Option<String>,
     /// 轮询间隔
     pub poll_interval: Duration,
+    /// 每天一次的全量同步间隔（`0` = 关闭）；大文件夹也会按这个间隔整表重拉
+    pub full_sync_interval: Duration,
     /// 最大邮件大小（字节）
     pub max_message_size: usize,
     /// 可选：附件直链域名（不填则从 /api/setting/websiteConfig 读取 r2Domain）
@@ -75,7 +77,7 @@ fn env_addr(name: &str, default: &str) -> Option<String> {
     }
 }
 
-/// 解析时长：`30`、`30s`、`5m`、`1h`。
+/// 解析时长：`30`、`30s`、`5m`、`1h`、`1d`。
 fn parse_duration(s: &str) -> Option<Duration> {
     let s = s.trim();
     if s.is_empty() {
@@ -85,6 +87,7 @@ fn parse_duration(s: &str) -> Option<Duration> {
         's' | 'S' => (&s[..s.len() - 1], 1u64),
         'm' | 'M' => (&s[..s.len() - 1], 60),
         'h' | 'H' => (&s[..s.len() - 1], 3600),
+        'd' | 'D' => (&s[..s.len() - 1], 86400),
         _ => (s, 1),
     };
     let n: u64 = num.trim().parse().ok()?;
@@ -129,7 +132,15 @@ impl Config {
 
         let poll_interval = match env_opt("POLL_INTERVAL") {
             Some(v) => parse_duration(&v).ok_or("POLL_INTERVAL 格式错误（例如 30s / 1m）")?,
-            None => Duration::from_secs(30),
+            None => Duration::from_secs(60),
+        };
+
+        // 每天一次的全量拉取（大文件夹也整表重拉，保证与 cloud-mail 完全一致）；
+        // `FULL_SYNC_INTERVAL=0` 关闭。
+        let full_sync_interval = match env_opt("FULL_SYNC_INTERVAL") {
+            Some(v) => parse_duration(&v)
+                .ok_or("FULL_SYNC_INTERVAL 格式错误（例如 24h / 1d / 0 关闭）")?,
+            None => Duration::from_secs(24 * 3600),
         };
 
         let max_message_size = env_opt("MAX_MESSAGE_SIZE")
@@ -149,6 +160,7 @@ impl Config {
             smtp_plain_addr,
             submission_addr,
             poll_interval,
+            full_sync_interval,
             max_message_size,
             r2_domain: env_opt("R2_DOMAIN"),
         })
@@ -171,6 +183,7 @@ impl Config {
             smtp_plain_addr: None,
             submission_addr: None,
             poll_interval: Duration::from_secs(60),
+            full_sync_interval: Duration::from_secs(24 * 3600),
             max_message_size: 25 * 1024 * 1024,
             r2_domain: None,
         }
@@ -189,6 +202,8 @@ mod tests {
         assert_eq!(parse_addr(Some("".into())), None);
         assert_eq!(parse_duration("30s"), Some(Duration::from_secs(30)));
         assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_duration("1d"), Some(Duration::from_secs(86400)));
+        assert_eq!(parse_duration("0"), Some(Duration::from_secs(0)));
         assert_eq!(parse_duration("15"), Some(Duration::from_secs(15)));
         assert_eq!(parse_duration("x"), None);
     }
