@@ -328,7 +328,8 @@ SUBMISSION_ADDR=:1587
    服务端也没有草稿箱，客户端“保存到草稿 / 移动到文件夹”会失败（通常退回本地草稿）。
 2. **不是真正的推送**：靠 `POLL_INTERVAL`（默认 30s）轮询 `GET /api/email/list`；变化会通过 `IDLE` 立即推给客户端。
 3. **未读状态**：cloud-mail 只有“标记已读”（`PUT /api/email/read`），没有“标记未读”。清除 `\Seen` 只在本地生效
-   （记在 `STATE_FILE`），Web 端仍显示已读。
+   （记在 `STATE_FILE`），Web 端仍显示已读。已发送邮件（`type=1`）在 cloud-mail 里 `unread` 默认为 0，
+   桥接在 IMAP 侧统一按已读（`\Seen`）呈现。
 4. **星标**：映射到 `/api/star/add`、`/api/star/cancel`，与 Web 端一致。
 5. **删除是服务端删除**：`EXPUNGE` 调用 `DELETE /api/email/delete`。cloud-mail 默认软删（`isDel`）；若管理员开启
    “同步删除”，则是**永久删除**，Web 端也无法恢复。

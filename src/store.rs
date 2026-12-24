@@ -464,15 +464,23 @@ impl Store {
         self.local.lock().unwrap().deleted.contains(&id)
     }
 
+    /// 是否已读。
+    /// 注意：cloud-mail 写入已发送邮件（type=1）时未设置 unread，走列默认值 0（未读），
+    /// 这里对客户端统一按已读处理；本地“强制未读”优先。
     pub fn is_seen(&self, item: &EmailItem) -> bool {
-        item.unread == 1 && !self.local.lock().unwrap().unread.contains(&item.email_id)
+        let l = self.local.lock().unwrap();
+        if l.unread.contains(&item.email_id) {
+            return false;
+        }
+        item.kind == 1 || item.unread == 1
     }
 
     /// 计算 IMAP FLAGS。
     pub fn flags_for(&self, item: &EmailItem) -> Vec<String> {
         let l = self.local.lock().unwrap();
         let mut f = Vec::new();
-        if item.unread == 1 && !l.unread.contains(&item.email_id) {
+        let seen = !l.unread.contains(&item.email_id) && (item.kind == 1 || item.unread == 1);
+        if seen {
             f.push("\\Seen".to_string());
         }
         if item.is_star == 1 {

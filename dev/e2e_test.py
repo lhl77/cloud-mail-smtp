@@ -165,6 +165,11 @@ def test_imap_multi():
 
     check(exists_count(select(c, "a5", "admin@example.com")) == 2, "admin@example.com 有 2 封")
     check(exists_count(select(c, "a6", "admin@example.com/Sent")) == 1, "admin@example.com/Sent 有 1 封")
+    c.send("a6b UID FETCH 3 (FLAGS)")
+    check(
+        b"\\Seen" in b"\n".join(c.read_until_tag("a6b")),
+        "已发送邮件（cloud-mail 里 unread 默认 0）在 IMAP 中视为 \\Seen",
+    )
     check(exists_count(select(c, "a7", "alias@example.com")) == 1, "alias@example.com 有 1 封")
     check(exists_count(select(c, "a8", "alias@example.com/Sent")) == 0, "alias@example.com/Sent 为 0 封")
     c.send('a9 SELECT "nope@example.com"')
