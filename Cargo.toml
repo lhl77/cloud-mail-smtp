@@ -1,6 +1,6 @@
 [package]
 name = "cloud-mail-smtp"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.75"
 description = "IMAP/SMTP bridge for Cloud Mail (cloud-mail) deployed on Cloudflare Workers"

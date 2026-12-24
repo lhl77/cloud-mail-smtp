@@ -66,7 +66,7 @@ impl Session {
     }
 
     fn domain(&self) -> String {
-        self.registry.cfg().bridge_domain.clone()
+        self.registry.cfg().smtp_domain.clone()
     }
 
     fn reset_transaction(&mut self) {

@@ -74,7 +74,7 @@ docker run -d --name cloud-mail-smtp --restart unless-stopped \
   --env-file config.env \
   -v /etc/letsencrypt:/certs:ro \
   -p 993:993 -p 465:465 -p 587:587 \
-  cloud-mail-smtp:local
+  cloud-mail-smtp:local --no-config
 ```
 
 ### 方式三：从源码构建
@@ -113,16 +113,22 @@ Spectrum / Workers 付费方案，且 Pro/Business 的 Spectrum 不终止 TLS）
 配置来源优先级（高 → 低）：
 
 1. 进程已有的环境变量（文件不会覆盖已有变量）
-2. 命令行指定的配置文件：`-c / --config <文件>`（显式指定时必须存在）
-3. 自动读取当前目录下存在的 `config.env`
+2. 命令行指定的配置文件：`-c / --config <文件>`（必须存在，否则报错退出）
+3. 当前目录下的 `config.env`（默认必须存在，否则报错退出）
+
+> 如果确实不用任何配置文件（Docker `--env-file`、systemd `EnvironmentFile`、Fly secrets 等纯环境变量部署），
+> 加 `--no-config` 跳过文件检查。
 
 命令行用法：
 
 ```text
-cloud-mail-smtp [-c, --config <FILE>] [-V, --version] [-h, --help]
+cloud-mail-smtp [-c, --config <FILE>] [--no-config] [-V, --version] [-h, --help]
 ```
 
 `config.env` 为 `KEY=VALUE` 文本，支持 `#` 注释、空行、`export ` 前缀与引号包裹。
+
+> 找不到配置文件、或任一监听端口无法绑定（被占用 / 无权限），程序都会**直接报错并以退出码 1 退出**。
+> 启动时会先绑定全部监听端口，不会带着“部分监听”继续跑。
 
 ### 配置项
 
@@ -132,7 +138,9 @@ cloud-mail-smtp [-c, --config <FILE>] [-V, --version] [-h, --help]
 | --- | --- | --- |
 | `CLOUD_MAIL_BASE_URL` | ✅ | cloud-mail 站点地址，如 `https://mail.example.com` |
 | `DEFAULT_FROM` |  | `From` 不是用户账号时的回退账号（单邮箱模式固定用该邮箱） |
-| `BRIDGE_DOMAIN` |  | 生成缺失 `Message-ID` 与问候语用；默认取站点主机名 |
+| `BRIDGE_DOMAIN` |  | 通用域名：生成缺失 `Message-ID`；默认取站点主机名，也是 `IMAP_DOMAIN` / `SMTP_DOMAIN` 的默认值 |
+| `IMAP_DOMAIN` |  | IMAP 对外域名（问候语 `* OK ... <域名> IMAP4rev1` 中自称的主机名）；默认 = `BRIDGE_DOMAIN` |
+| `SMTP_DOMAIN` |  | SMTP 对外域名（`220 <域名> ESMTP` Banner 与 `EHLO` 回应首行）；默认 = `BRIDGE_DOMAIN` |
 | `IMAP_ADDR` |  | IMAP 监听，默认 `:993`；有证书时为隐式 TLS，否则明文；置空禁用 |
 | `SMTP_ADDR` |  | SMTP 监听，默认 `:465`，同上 |
 | `SUBMISSION_ADDR` |  | 提交端口，默认 `:587`，始终为「明文 + STARTTLS（有证书时）」；置空禁用 |
@@ -164,6 +172,14 @@ BRIDGE_DOMAIN=mail.example.com
 
 `IMAP_PLAIN_ADDR` / `SMTP_PLAIN_ADDR` 默认不设置，不占端口（需要时再显式配置）。
 把某个变量置空（如 `SMTP_ADDR=`）即可禁用对应监听。程序无 HTTP 管理端口 / 指标端口，也不发起任何入站以外的连接。
+
+**端口被占用时（如 993 / 465 / 587 已被其他服务监听）程序会报错并退出**，例如：
+
+```text
+启动失败: 监听 0.0.0.0:993 失败: Address already in use (os error 98)（端口可能已被占用；……）
+```
+
+排查：`ss -lntp | grep -E ':(993|465|587)\b'`，释放占用进程或修改对应 `*_ADDR` / 将其置空。
 
 ---
 
@@ -233,6 +249,49 @@ DNS 配置：
 
 未配置 `TLS_CERT` / `TLS_KEY` 时所有监听均为明文，仅适合本机或上游已有 TLS 终止代理的场景。
 
+### 用宝塔面板申请证书
+
+可以。宝塔的「SSL → Let's Encrypt」申请到的就是标准 PEM 证书，直接给桥接用：
+
+1. **先把两个域名解析到服务器**：在 DNS 里把 `imap.你的域名`、`smtp.你的域名` 的 A / AAAA 记录指向运行桥接的主机
+   （不要改 MX 记录，收信仍由 Cloudflare Email Routing 负责）。
+2. **申请证书**（二选一）：
+   - 在宝塔「网站」里建两个站点（如 `imap.example.com`、`smtp.example.com`，不需要 PHP/数据库），
+     分别进「设置 → SSL → Let's Encrypt → 文件验证」申请；
+   - 或者用 DNS 验证（域名接在 Cloudflare 且有 API Token 时最方便）申请**一张多域名/泛域名证书**，
+     把 `imap.example.com` 和 `smtp.example.com` 一起写进证书，这样一个证书就能同时被 993/465/587 使用。
+3. **抄下证书路径**（宝塔默认在站点目录下）：
+
+   ```text
+   /www/server/panel/vhost/cert/imap.example.com/fullchain.pem   → TLS_CERT
+   /www/server/panel/vhost/cert/imap.example.com/privkey.pem     → TLS_KEY
+   ```
+
+   （两个域名各申请了一张证书的话，二选一即可——桥接只加载一张证书；要么就用第 2 步的多域名证书。）
+4. **给配置填上路径**（建议复制到自己的目录，避免宝塔站点变更时路径变化）：
+
+   ```bash
+   sudo install -d -m 750 /etc/cloud-mail-smtp
+   sudo cp /www/server/panel/vhost/cert/imap.example.com/fullchain.pem /etc/cloud-mail-smtp/fullchain.pem
+   sudo cp /www/server/panel/vhost/cert/imap.example.com/privkey.pem   /etc/cloud-mail-smtp/privkey.pem
+   sudo chown -R cloudmail:cloudmail /etc/cloud-mail-smtp
+   sudo chmod 640 /etc/cloud-mail-smtp/privkey.pem
+   ```
+
+   ```ini
+   IMAP_DOMAIN=imap.example.com
+   SMTP_DOMAIN=smtp.example.com
+   TLS_CERT=/etc/cloud-mail-smtp/fullchain.pem
+   TLS_KEY=/etc/cloud-mail-smtp/privkey.pem
+   ```
+
+   注意：运行用户（systemd 的 `User=cloudmail`，或容器用户）必须能读到这两个文件，否则启动时报读取失败；
+   证书的 SAN 需包含客户端实际连接的域名（`imap.*` 和 `smtp.*`，否则客户端会报证书域名不匹配）。
+5. **放行防火墙/安全组**：`993/tcp`、`465/tcp`、`587/tcp`（云服务器安全组 + 宝塔「安全」里都要放行）。
+6. **续期**：宝塔的 Let's Encrypt 会自动续期并覆盖证书文件，但桥接程序在启动时加载证书、**不会热重载**，
+   续期后需要重启：`systemctl restart cloud-mail-smtp`（可在宝塔「计划任务」里加一个续期后执行的 shell，
+   或改用 certbot 的 `--deploy-hook "systemctl restart cloud-mail-smtp"`）。
+
 ---
 
 ## 部署
@@ -249,7 +308,7 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=/etc/cloud-mail-smtp/config.env
-ExecStart=/usr/local/bin/cloud-mail-smtp
+ExecStart=/usr/local/bin/cloud-mail-smtp --no-config
 Restart=always
 RestartSec=5
 User=cloudmail
@@ -299,6 +358,8 @@ SMTP_ADDR=
 IMAP_PLAIN_ADDR=:1143
 SUBMISSION_ADDR=:1587
 ```
+
+（Fly 上用 secrets / env 注入配置，启动参数加 `--no-config`，或在镜像里放一份 `config.env`）
 
 ---
 
@@ -443,7 +504,7 @@ env CLOUD_MAIL_BASE_URL=http://127.0.0.1:8899 \
     BRIDGE_DOMAIN=mail.example.com \
     IMAP_ADDR=:1143 SMTP_ADDR= SUBMISSION_ADDR=:1250 \
     POLL_INTERVAL=5s \
-    ./target/debug/cloud-mail-smtp &
+    ./target/debug/cloud-mail-smtp --no-config &
 
 # 3) 以 mock 账号 admin@example.com / secret 登录：IMAP 全流程、多邮箱文件夹、单邮箱、SMTP、IDLE
 python3 dev/e2e_test.py 1143 1250
@@ -457,7 +518,7 @@ python3 dev/stdlib_test.py
 `.github/workflows/release.yml` 在推送 `v*` 标签时自动构建并创建 GitHub Release：
 
 ```bash
-git tag v0.3.0
+git tag v0.4.0
 git push origin main --tags
 ```
 

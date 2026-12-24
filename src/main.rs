@@ -41,11 +41,13 @@ fn print_help() {
 用法:\n  \
   cloud-mail-smtp [选项] [配置文件]\n\n\
 选项:\n  \
-  -c, --config <FILE>   指定配置文件（默认自动加载当前目录下的 config.env）\n  \
+  -c, --config <FILE>   指定配置文件（默认必须存在当前目录下的 config.env）\n  \
+  --no-config           不读取任何配置文件，仅使用环境变量\n  \
   -V, --version         显示版本\n  \
   -h, --help            显示本帮助\n\n\
 配置通过环境变量提供，字段见 config.env.example；\
-配置文件的优先级低于已存在的环境变量。",
+配置文件的优先级低于已存在的环境变量。\n\
+默认行为：找不到 ./config.env 则报错退出；端口被占用 / 无法监听也直接报错退出。",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -89,6 +91,7 @@ fn main() {
     // 命令行参数：-h/--help、-V/--version、-c/--config <FILE>、或直接传配置文件路径
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut config_arg: Option<String> = None;
+    let mut no_config = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -99,6 +102,9 @@ fn main() {
             "-V" | "--version" => {
                 println!("cloud-mail-smtp {}", env!("CARGO_PKG_VERSION"));
                 return;
+            }
+            "--no-config" => {
+                no_config = true;
             }
             "-c" | "--config" => {
                 i += 1;
@@ -122,15 +128,24 @@ fn main() {
         i += 1;
     }
 
-    // 配置文件：显式指定则必须存在；否则尝试加载当前目录下的 config.env
-    let env_file: Option<PathBuf> = match config_arg {
-        Some(p) => Some(PathBuf::from(p)),
-        None => {
-            let p = PathBuf::from("config.env");
-            if p.is_file() {
+    // 配置文件：--no-config 则跳过；显式指定 / 默认 ./config.env 均必须存在
+    let env_file: Option<PathBuf> = if no_config {
+        None
+    } else {
+        match config_arg {
+            Some(p) => Some(PathBuf::from(p)),
+            None => {
+                let p = PathBuf::from("config.env");
+                if !p.is_file() {
+                    eprintln!(
+                        "错误：未找到配置文件 {}。\n\
+                         请将 config.env 放到当前目录，或用 -c <文件> 指定；\n\
+                         若希望只使用环境变量，请加 --no-config。",
+                        p.display()
+                    );
+                    std::process::exit(1);
+                }
                 Some(p)
-            } else {
-                None
             }
         }
     };
@@ -173,7 +188,7 @@ async fn run(env_file: Option<PathBuf>) -> anyhow::Result<()> {
 
     info!("cloud-mail-smtp {} 启动", env!("CARGO_PKG_VERSION"));
     info!("cloud-mail 地址: {}", cfg.base_url);
-    info!("桥接域名: {}", cfg.bridge_domain);
+    info!("域名: bridge={} imap={} smtp={}", cfg.bridge_domain, cfg.imap_domain, cfg.smtp_domain);
     match &cfg.tls {
         Some(_) => info!("TLS: 已配置证书"),
         None => warn!(
@@ -207,15 +222,29 @@ async fn run(env_file: Option<PathBuf>) -> anyhow::Result<()> {
         targets.push((a.clone(), Kind::Smtp, false));
     }
 
+    // 先完成全部监听绑定：任一端口无法绑定（被占用、无权限…）就直接报错退出，
+    // 不带着“部分监听”继续运行。
+    let mut bound: Vec<(TcpListener, String, Kind, bool)> = Vec::new();
+    for (addr, kind, implicit) in targets {
+        let listener = TcpListener::bind(&addr).await.map_err(|e| {
+            anyhow::anyhow!(
+                "监听 {} 失败: {}（端口可能已被占用；请释放端口、修改对应 *_ADDR，或将其置空禁用）",
+                addr,
+                e
+            )
+        })?;
+        bound.push((listener, addr, kind, implicit));
+    }
+
     let registry = Registry::new(cfg.clone());
     info!("初始化完成，等待客户端连接（登录请使用 cloud-mail 账号邮箱与密码）");
 
     let mut handles = Vec::new();
-    for (addr, kind, implicit) in targets {
+    for (listener, addr, kind, implicit) in bound {
         let registry = registry.clone();
         let tls = tls.clone();
         handles.push(tokio::spawn(async move {
-            listen(addr, registry, tls, kind, implicit).await;
+            serve_listener(listener, addr, registry, tls, kind, implicit).await;
         }));
     }
 
@@ -228,21 +257,15 @@ async fn run(env_file: Option<PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 监听某个地址并循环 accept。`implicit` 为 true 时由监听层完成 TLS 握手。
-async fn listen(
+/// 循环 accept 一个已绑定的监听。`implicit` 为 true 时由监听层完成 TLS 握手。
+async fn serve_listener(
+    listener: TcpListener,
     addr: String,
     registry: Arc<Registry>,
     tls: Option<TlsAcceptor>,
     kind: Kind,
     implicit: bool,
 ) {
-    let listener = match TcpListener::bind(&addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!("监听 {} 失败: {}", addr, e);
-            return;
-        }
-    };
     let label = match (kind, implicit) {
         (Kind::Imap, true) => "IMAP (TLS)",
         (Kind::Imap, false) => "IMAP (明文)",

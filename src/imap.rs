@@ -252,9 +252,10 @@ impl Session {
 
     async fn greeting(&mut self) -> io::Result<()> {
         let caps = self.capabilities();
+        let domain = self.registry.cfg().imap_domain.clone();
         self.send(&format!(
-            "* OK [CAPABILITY {}] cloud-mail-smtp IMAP ready\r\n",
-            caps
+            "* OK [CAPABILITY {}] {} IMAP4rev1 cloud-mail-smtp ready\r\n",
+            caps, domain
         ))
         .await
     }

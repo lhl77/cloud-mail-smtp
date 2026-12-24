@@ -18,6 +18,10 @@ pub struct Config {
     pub base_url: String,
     /// 域名：用于生成 Message-ID、IMAP/SMTP 问候语
     pub bridge_domain: String,
+    /// IMAP 对外域名（问候语中自称的主机名），未设则用 `bridge_domain`
+    pub imap_domain: String,
+    /// SMTP 对外域名（220 Banner / EHLO 回应中的主机名），未设则用 `bridge_domain`
+    pub smtp_domain: String,
     /// 发件 From 不在用户账号列表时，回退使用的邮箱地址
     pub default_from: Option<String>,
     /// TLS 证书；不配置则所有监听均为明文（用于本机测试 / 上游 TLS 终止代理）
@@ -104,6 +108,9 @@ impl Config {
             })
             .unwrap_or_else(|| "localhost".to_string());
 
+        let imap_domain = env_opt("IMAP_DOMAIN").unwrap_or_else(|| bridge_domain.clone());
+        let smtp_domain = env_opt("SMTP_DOMAIN").unwrap_or_else(|| bridge_domain.clone());
+
         let tls = match (env_opt("TLS_CERT"), env_opt("TLS_KEY")) {
             (Some(cert), Some(key)) => Some(TlsPaths { cert, key }),
             (None, None) => None,
@@ -132,6 +139,8 @@ impl Config {
         Ok(Config {
             base_url,
             bridge_domain,
+            imap_domain,
+            smtp_domain,
             default_from: env_opt("DEFAULT_FROM"),
             tls,
             imap_addr,
@@ -152,6 +161,8 @@ impl Config {
         Config {
             base_url: base_url.trim_end_matches('/').to_string(),
             bridge_domain: "mail.example.com".into(),
+            imap_domain: "imap.example.com".into(),
+            smtp_domain: "smtp.example.com".into(),
             default_from: None,
             tls: None,
             imap_addr: None,
