@@ -136,7 +136,7 @@ cloud-mail-smtp [-c, --config <FILE>] [--no-config] [-V, --version] [-h, --help]
 
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
-| `CLOUD_MAIL_BASE_URL` | ✅ | cloud-mail 站点地址，如 `https://mail.example.com` |
+| `CLOUD_MAIL_BASE_URL` | 是 | cloud-mail 站点地址，如 `https://mail.example.com` |
 | `DEFAULT_FROM` |  | `From` 不是用户账号时的回退账号（单邮箱模式固定用该邮箱） |
 | `BRIDGE_DOMAIN` |  | 通用域名：生成缺失 `Message-ID`；默认取站点主机名，也是 `IMAP_DOMAIN` / `SMTP_DOMAIN` 的默认值 |
 | `IMAP_DOMAIN` |  | IMAP 对外域名（问候语 `* OK ... <域名> IMAP4rev1` 中自称的主机名）；默认 = `BRIDGE_DOMAIN` |
@@ -151,7 +151,8 @@ cloud-mail-smtp [-c, --config <FILE>] [--no-config] [-V, --version] [-h, --help]
 | `FULL_SYNC_INTERVAL` |  | 全量同步间隔，默认 `24h`：到期后**大文件夹也整表重拉**（保证网页端删除/旧邮件标志变化都同步）；`0` 关闭；支持 `s/m/h/d` |
 | `MAX_MESSAGE_SIZE` |  | 单封邮件上限，默认 25MB |
 | `R2_DOMAIN` |  | 附件直链域名；不填自动读取 `/api/setting/websiteConfig` 的 `r2Domain` |
-| `RUST_LOG` |  | 日志级别，默认 `info` |
+| `RUST_LOG` |  | 日志级别，默认 `info`。日志格式为 `HH:MM:SS LEVEL 消息`（本地时间，
+无 emoji）；仅在交互式终端输出 ANSI 颜色，重定向 / docker / systemd 下为纯文本 |
 
 ### 最小可用配置
 
@@ -215,7 +216,7 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 - 同一账号的多个连接共享一份状态缓存（一个轮询器）；登录只在首次（或密码变更）时调用 `/api/login`，
   不会因为客户端重连就把 Web 端登录 token 挤出（cloud-mail 每用户最多 10 个 token）
 
-> ⚠️ 若 cloud-mail 后台开启了「登录人机验证（Turnstile）」，`/api/login` 需要 `token`，
+> 注意：若 cloud-mail 后台开启了「登录人机验证（Turnstile）」，`/api/login` 需要 `token`，
 > 桥接程序无法代为完成，这种站点需先关闭登录验证。
 
 ---
@@ -632,7 +633,7 @@ python3 dev/stdlib_test.py
 `.github/workflows/release.yml` 在推送 `v*` 标签时自动构建并创建 GitHub Release：
 
 ```bash
-git tag v0.4.1
+git tag v1.0.0
 git push origin main --tags
 ```
 

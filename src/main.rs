@@ -15,6 +15,7 @@ mod smtp;
 mod store;
 mod util;
 
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +24,8 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -33,6 +36,25 @@ use crate::registry::Registry;
 enum Kind {
     Imap,
     Smtp,
+}
+
+/// 监听标签（用于启动日志）。
+fn listener_label(kind: Kind, implicit: bool) -> &'static str {
+    match (kind, implicit) {
+        (Kind::Imap, true) => "IMAP (TLS)",
+        (Kind::Imap, false) => "IMAP (明文)",
+        (Kind::Smtp, true) => "SMTP (TLS)",
+        (Kind::Smtp, false) => "SMTP / Submission (明文 + 可选 STARTTLS)",
+    }
+}
+
+/// 终端日志时间：本地时间 `HH:MM:SS`（不用 RFC3339 的完整 UTC 时间戳，更短更易读）。
+struct LocalTime;
+
+impl FormatTime for LocalTime {
+    fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
+        write!(w, "{}", chrono::Local::now().format("%H:%M:%S"))
+    }
 }
 
 fn print_help() {
@@ -167,17 +189,21 @@ fn main() {
         }
     };
     if let Err(e) = rt.block_on(run(env_file)) {
+        // 日志已初始化时由 error! 输出（带时间/级别）；这里不再重复打印
         error!("启动失败: {:#}", e);
-        eprintln!("启动失败: {:#}", e);
         std::process::exit(1);
     }
 }
 
 async fn run(env_file: Option<PathBuf>) -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // 终端显示：本地时间 HH:MM:SS + 级别 + 消息，无 emoji；
+    // 仅在真正的交互式终端输出颜色（重定向 / docker logs / systemd 时为纯文本）。
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_ansi(std::io::stdout().is_terminal())
+        .with_timer(LocalTime)
         .init();
 
     if let Some(p) = &env_file {
@@ -187,8 +213,11 @@ async fn run(env_file: Option<PathBuf>) -> anyhow::Result<()> {
     let cfg = Config::from_env().map_err(|e| anyhow::anyhow!(e))?;
 
     info!("cloud-mail-smtp {} 启动", env!("CARGO_PKG_VERSION"));
-    info!("cloud-mail 地址: {}", cfg.base_url);
-    info!("域名: bridge={} imap={} smtp={}", cfg.bridge_domain, cfg.imap_domain, cfg.smtp_domain);
+    info!("站点: {}", cfg.base_url);
+    info!(
+        "域名: bridge={} imap={} smtp={}",
+        cfg.bridge_domain, cfg.imap_domain, cfg.smtp_domain
+    );
     match &cfg.tls {
         Some(_) => info!("TLS: 已配置证书"),
         None => warn!(
@@ -237,16 +266,17 @@ async fn run(env_file: Option<PathBuf>) -> anyhow::Result<()> {
     }
 
     let registry = Registry::new(cfg.clone());
-    info!("初始化完成，等待客户端连接（登录请使用 cloud-mail 账号邮箱与密码）");
 
     let mut handles = Vec::new();
     for (listener, addr, kind, implicit) in bound {
+        info!("监听: {} [{}]", addr, listener_label(kind, implicit));
         let registry = registry.clone();
         let tls = tls.clone();
         handles.push(tokio::spawn(async move {
             serve_listener(listener, addr, registry, tls, kind, implicit).await;
         }));
     }
+    info!("启动完成，等待客户端连接（登录请使用 cloud-mail 账号邮箱与密码）");
 
     // 等待退出信号
     tokio::signal::ctrl_c().await?;
@@ -266,14 +296,6 @@ async fn serve_listener(
     kind: Kind,
     implicit: bool,
 ) {
-    let label = match (kind, implicit) {
-        (Kind::Imap, true) => "IMAP (TLS)",
-        (Kind::Imap, false) => "IMAP (明文)",
-        (Kind::Smtp, true) => "SMTP (TLS)",
-        (Kind::Smtp, false) => "SMTP / Submission (明文 + 可选 STARTTLS)",
-    };
-    info!("已监听 {} [{}]", addr, label);
-
     loop {
         let (sock, peer) = match listener.accept().await {
             Ok(v) => v,
