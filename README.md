@@ -513,6 +513,20 @@ SUBMISSION_ADDR=:1587
     - 轮询遇错退避（60s→300s），不再每 30s 硬拨；
     - 错误日志里的超长 SQL 会被压缩并截断到 ~300 字符，便于阅读。
 
+    **减少 D1 行读取的具体做法**（重要：cloud-mail 的 `/api/email/list` 每次调用服务端都要跑一次
+    `count(*)`，大文件夹下一次就是几千行读，即使只要 1 封）：
+    - **收件箱轮询改用 `GET /api/email/latest`**：只查比已知最大 `emailId` 更大的新邮件，**没有 count 扫描**，
+      无新邮件时几乎零成本（因此轮询收件箱不再产生全表扫描）；
+    - **定期完整核对**：每 10 个轮询周期（10 分钟）才做一次 `email/list` 核对，检测网页端删除与最近 50 封的
+      标志变化；`Sent` 文件夹没有增量接口，每 5 个周期查一次（自己发信后另有主动刷新）；
+    - **`ENVELOPE` 直接用摘要渲染**：摘要里已有时间/主题/地址，不再为每封邮件发 `full=1`；
+      缺的真实 Message-ID 用稳定的 `cloudmail.<emailId>@<域>` 代替（回复时仍能正确匹配 reply 语义）。
+      实测 `FETCH 1:100 (UID FLAGS ENVELOPE)` 由 17 秒（100 次 full=1，每次都带全表 count）降到 **0.01 秒**；
+    - **单封补齐限定日期区间**：按需取 `full=1`（`RFC822.SIZE`/`BODYSTRUCTURE`/正文）时，
+      附上该邮件的 `startDate=endDate=createTime`，把 `count(*)` 从全文件夹缩到同一秒（实测 20 封 `RFC822.SIZE` 仅 0.65 秒）；
+    - **发信相关查询限定最近 1 小时**（`latest_sent_id` / 去重匹配）；
+    - `BODYSTRUCTURE`/`RFC822.SIZE`/正文仍会按需 `full=1`（需要附件元信息/正文才能准确），但有缓存且已很便宜。
+
     > 如果**连网页端登录**也报 `code=500: Failed query: …`，那是 cloud-mail 服务端 D1 数据库本身的问题
     > （常见于 D1 日配额用尽/数据库故障，免费版每天 500 万行读 / 10 万行写）。请到 Cloudflare 后台
     > D1 → 指标里看读写量；桥接会持续退避重试，服务恢复后自动恢复，无需重启。
@@ -585,7 +599,9 @@ scripts/       build-dist.sh（本地打包 dist/）
 ### 本地联调（不需要真实 cloud-mail）
 
 ```bash
-# 1) 启动 mock cloud-mail（模拟 /api/login、/api/email/list、/api/email/send 等）
+# 1) 启动 mock cloud-mail（模拟 /api/login、/api/email/list、/api/email/latest、/api/email/send 等）
+#    CM_MOCK_LOG=1 可打印每个请求（用于确认轮询只走 /email/latest）；
+#    POST /__push {"subject":"..."} 可注入一封新收件（e2e 的增量轮询测试用它）
 python3 dev/cm_mock.py 8899 &
 
 # 2) 以明文模式启动桥接程序（无需配置任何账号密码）

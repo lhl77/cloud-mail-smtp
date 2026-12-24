@@ -16,6 +16,7 @@
 """
 import base64
 import json
+import os
 import re
 import sys
 import threading
@@ -89,8 +90,9 @@ def public_email(e):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, fmt, *args):  # 安静
-        pass
+    def log_message(self, fmt, *args):  # 安静（CM_MOCK_LOG=1 时打印请求，便于排查请求量）
+        if os.environ.get("CM_MOCK_LOG") == "1":
+            print(fmt % args, flush=True)
 
     def _json(self, obj, status=200):
         body = json.dumps(obj).encode()
@@ -186,6 +188,36 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         body = self._read_body()
+        if u.path == "/__push":
+            # 测试专用：往 mock 里塞一封新的收件（模拟外部投递），用来验证增量轮询
+            with LOCK:
+                STATE["next_id"] += 1
+                eid = STATE["next_id"]
+                STATE["emails"].append({
+                    "emailId": eid,
+                    "sendEmail": "ext@example.com",
+                    "name": "ext",
+                    "toEmail": "",
+                    "toName": "",
+                    "accountId": body.get("accountId", 1),
+                    "userId": 1,
+                    "subject": body.get("subject", "mock push"),
+                    "text": "pushed body",
+                    "content": "<p>pushed body</p>",
+                    "recipient": json.dumps([{"address": "admin@example.com", "name": ""}]),
+                    "cc": "",
+                    "bcc": "",
+                    "messageId": f"<push{eid}@example.com>",
+                    "inReplyTo": "",
+                    "relation": "",
+                    "type": 0,
+                    "status": 0,
+                    "unread": 0,
+                    "isDel": 0,
+                    "createTime": "2026-12-24 00:00:00",
+                    "attList": [],
+                })
+            return self._json(ok({"emailId": STATE["next_id"]}))
         if u.path == "/api/login":
             # 透传登录：接受几个测试账号（extra@example.com 故意不是任何邮箱账号，用于测单邮箱模式报错）
             login_users = {"admin@example.com", "alias@example.com", "extra@example.com"}

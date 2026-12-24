@@ -831,13 +831,18 @@ impl Session {
             FetchItem::Rfc822 | FetchItem::Rfc822Text => true,
             _ => false,
         });
-        // 快照里是摘要（full=0）；若本次 FETCH 需要 ENVELOPE/BODYSTRUCTURE/SIZE/正文/头，
+        // 快照里是摘要（full=0）；若本次 FETCH 需要 BODYSTRUCTURE/SIZE/正文/头，
         // 先并发预取所有涉及的完整记录（FLAGS/UID/INTERNALDATE 不会发云端请求）。
+        //
+        // 注意：ENVELOPE **不**在此列。ENVELOPE 需要的日期/主题/收件人/发件人摘要里都有，
+        // 缺的只有真实的 Message-ID / In-Reply-To（摘要接口不返回）→ 用稳定的合成
+        // Message-ID `cloudmail.<emailId>@<域>` 代替（与 `msgid_keys` 一致，回复仍能匹配）。
+        // 否则客户端列举邮箱（如 Thunderbird 打开文件夹）会为每封邮件发一次 full=1 请求，
+        // 而 /email/list 每次调用服务端都要 count(*) 扫全表，读取量爆炸。
         let need_full_item = items.iter().any(|it| {
             matches!(
                 it,
-                FetchItem::Envelope
-                    | FetchItem::BodyStructure
+                FetchItem::BodyStructure
                     | FetchItem::Rfc822Size
                     | FetchItem::Body { .. }
                     | FetchItem::Rfc822

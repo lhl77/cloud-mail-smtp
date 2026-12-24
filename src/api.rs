@@ -480,6 +480,30 @@ impl ApiClient {
         Ok(resp)
     }
 
+    /// 增量拉取比 `email_id` 更大的新邮件（`GET /api/email/latest`）。
+    ///
+    /// 与 `/api/email/list` 相比，服务端**不做 `count(*)` 全表扫描**（只查增量，最多 50 条），
+    /// 因此适合轮询；但只支持收件（`type=0`），且返回的字段是完整字段（同 `full=1`）。
+    /// `account_id == None` 表示聚合全部邮箱（`allReceive=1`）。
+    pub async fn email_latest(
+        &self,
+        account_id: Option<u64>,
+        email_id: u64,
+    ) -> Result<Vec<EmailItem>, ApiError> {
+        let params: Vec<(String, String)> = vec![
+            ("accountId".into(), account_id.unwrap_or(0).to_string()),
+            (
+                "allReceive".into(),
+                if account_id.is_some() { "0".into() } else { "1".into() },
+            ),
+            ("emailId".into(), email_id.to_string()),
+        ];
+        let data = self.get("/api/email/latest", &params).await?;
+        let list: Vec<EmailItem> =
+            serde_json::from_value(data).map_err(|e| ApiError::new(500, e.to_string()))?;
+        Ok(list)
+    }
+
     /// 标记已读（cloud-mail 没有标记未读接口）。
     pub async fn mark_read(&self, ids: &[u64]) -> Result<(), ApiError> {
         if ids.is_empty() {

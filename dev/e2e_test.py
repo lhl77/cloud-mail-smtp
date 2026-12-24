@@ -537,6 +537,34 @@ def test_idle():
     other.close()
 
 
+def test_poll_latest():
+    print("== 轮询增量（/email/latest，无 count 扫描） ==")
+    c, ok, _ = imap_login(tag="p1")
+    check(ok, "增量轮询：登录")
+    st = select(c, "p2", "INBOX")
+    before = exists_count(st)
+    req = urllib.request.Request(
+        MOCK + "/__push",
+        data=json.dumps({"subject": "poll latest"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req) as r:
+        r.read()
+    got = None
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        n = exists_count(select(c, "p3", "INBOX"))
+        if n == before + 1:
+            got = n
+            break
+        time.sleep(1)
+    check(got == before + 1, f"增量轮询发现新收件（{before} → {got}）")
+    c.send("p9 LOGOUT")
+    c.read_until_tag("p9")
+    c.close()
+
+
 def test_tls():
     print("== TLS / STARTTLS ==")
     c = LineConn("127.0.0.1", IMAP_TLS_PORT, implicit_tls=True)
@@ -609,6 +637,7 @@ if __name__ == "__main__":
         test_imap_multi()
         test_single_and_smtp()
         test_idle()
+        test_poll_latest()
     print()
     if FAILED:
         print(f"失败 {len(FAILED)} 项:")

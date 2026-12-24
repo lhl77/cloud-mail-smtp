@@ -439,6 +439,64 @@ impl Store {
         Ok(changed)
     }
 
+    /// 用 `GET /api/email/latest` 增量刷新收件类文件夹。
+    ///
+    /// `/api/email/list` 每次调用服务端都会做一次 `count(*)`（扫描整个文件夹的邮件行），
+    /// 大文件夹轮询一次就是几千行读；而 `latest` 只查「比已知最大 emailId 更大」的新邮件，
+    /// 无 count 扫描，静态时几乎零成本。
+    /// 代价：不检测删除/标志变化（由轮询器每周期的完整 `refresh_mailbox` 核对负责）。
+    pub async fn refresh_inbox_latest(
+        self: &Arc<Self>,
+        key: FolderKey,
+    ) -> Result<bool, ApiError> {
+        let _guard = self.refresh_lock.lock().await;
+        let prev = match self.snapshot(key) {
+            Some(s) => s,
+            None => return Ok(false),
+        };
+        let mut items: Vec<EmailItem> = prev.items.clone();
+        let mut cursor = items.last().map(|i| i.email_id).unwrap_or(0);
+        let mut changed = false;
+        for _ in 0..20 {
+            let batch = self.api.email_latest(key.account_id, cursor).await?;
+            let n = batch.len();
+            if n == 0 {
+                break;
+            }
+            cursor = batch
+                .iter()
+                .map(|i| i.email_id)
+                .max()
+                .unwrap_or(cursor);
+            for mut it in batch {
+                // latest 返回完整字段（同 full=1，含 content/attList）
+                it.partial = false;
+                if let Ok(idx) = items.binary_search_by_key(&it.email_id, |i| i.email_id) {
+                    items[idx] = it;
+                } else {
+                    items.push(it);
+                }
+                changed = true;
+            }
+            if n < 50 {
+                break;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        items.sort_by_key(|i| i.email_id);
+        items.dedup_by_key(|i| i.email_id);
+        let total = items.len() as u64;
+        let new_snap = Arc::new(Snapshot {
+            items,
+            total,
+            uid_validity: prev.uid_validity,
+        });
+        self.snapshots.write().unwrap().insert(key, new_snap);
+        Ok(true)
+    }
+
     /// 构造列表查询（默认摘要 `full=0`，大幅降低云端 CPU 与响应体大小）。
     /// `account_id = None` 时聚合全部账号（allReceive=1）。
     fn query(&self, key: FolderKey, email_id: u64, size: u32, time_sort: i32) -> EmailQuery {
@@ -473,6 +531,13 @@ impl Store {
         };
         let mut q = self.query(key, item.email_id.saturating_add(1), 1, 0);
         q.full = true;
+        // 关键：/email/list 每次调用服务端都会跑 count(*)。不加日期限制的话，
+        // 每补齐一封邮件都要把整个文件夹的邮件行扫一遍（大文件夹 = 几千行读/封）。
+        // 用该邮件的 create_time 作为 [起, 止] 区间，把 count 限定到同一秒内（1 行）。
+        if !item.create_time.trim().is_empty() {
+            q.start_date = Some(item.create_time.clone());
+            q.end_date = Some(item.create_time.clone());
+        }
         let resp = self.api.email_list(&q).await?;
         let found = resp.list.into_iter().find(|e| e.email_id == item.email_id);
         let full = match found {
@@ -978,7 +1043,11 @@ impl Store {
             kind: MailboxKind::Sent,
             account_id: None,
         };
-        let q = self.query(key, 0, 1, 0);
+        let mut q = self.query(key, 0, 1, 0);
+        // 只关心最近的发信：限定日期区间，避免 /email/list 的 count(*) 扫整个发件箱
+        q.start_date = Some(fmt_dt(
+            (Utc::now() - chrono::Duration::hours(1)).naive_utc(),
+        ));
         let resp = self.api.email_list(&q).await.ok()?;
         resp.list.first().map(|e| e.email_id)
     }
@@ -989,7 +1058,10 @@ impl Store {
             kind: MailboxKind::Sent,
             account_id: None,
         };
-        let q = self.query(key, 0, 5, 0);
+        let mut q = self.query(key, 0, 5, 0);
+        q.start_date = Some(fmt_dt(
+            (Utc::now() - chrono::Duration::hours(1)).naive_utc(),
+        ));
         let resp = self.api.email_list(&q).await.ok()?;
         let now = Utc::now();
         let want_subject = payload.subject.trim();
@@ -1045,20 +1117,30 @@ impl Store {
             loop {
                 iv.tick().await;
                 tick += 1;
-                let full = tick % 10 == 0;
+                // 每 10 个周期做一次「完整核对」：拉最新一页（含 count）检测删除与最近 50 封的
+                // 标志变化；小文件夹（<=200 封）顺便全量重拉。中间周期走便宜的增量接口。
+                let reconcile = tick % 10 == 0;
                 let keys: Vec<FolderKey> =
                     me.snapshots.read().unwrap().keys().copied().collect();
                 let mut errs = 0u32;
                 for key in keys {
-                    // 周期性全量重拉只对「小文件夹（<=200 封）」做（每 5 分钟）：
-                    // 大文件夹每次全量会把 D1 读爆（cloud-mail 后端报 code=500 Failed query），
-                    // 大文件夹的新邮件/标志变化由增量同步处理，数量对不上时仍会自动全量重建。
                     let small = me
                         .snapshot(key)
                         .map(|s| s.items.len() <= 200)
                         .unwrap_or(true);
-                    let key_full = full && small;
-                    match me.refresh_mailbox(key, key_full).await {
+                    let key_full = reconcile && small;
+                    // 发件文件夹没有增量接口（/email/latest 只支持收件），且变化少
+                    // （自己发信后另有主动刷新）：每 5 个周期查一次即可。
+                    if key.kind == MailboxKind::Sent && !key_full && !reconcile && tick % 5 != 0 {
+                        continue;
+                    }
+                    let res = if key.kind == MailboxKind::Inbox && !key_full && !reconcile {
+                        // 收件：`/email/latest` 增量（无 count 全表扫描）
+                        me.refresh_inbox_latest(key).await
+                    } else {
+                        me.refresh_mailbox(key, key_full).await
+                    };
+                    match res {
                         Ok(true) => {
                             debug!("轮询发现 {} 有变化", key.kind.name());
                             me.signal();
