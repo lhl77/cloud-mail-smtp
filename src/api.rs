@@ -30,6 +30,11 @@ impl ApiError {
             message: message.into(),
         }
     }
+
+    /// 是否属于云端临时故障（网络错误 / Cloudflare 5xx / 1102 等），可重试。
+    pub fn transient(&self) -> bool {
+        matches!(self.code, 0 | 502 | 503 | 504)
+    }
 }
 
 /// 登录凭据（透传 cloud-mail 账号邮箱与密码，401 时自动重新登录）。
@@ -68,6 +73,7 @@ pub fn build_http_client() -> reqwest::Client {
 }
 
 /// 透传登录：调用 cloud-mail `POST /api/login`，成功返回 JWT。
+/// 云端临时故障（Cloudflare 5xx / 1102 等）会退避重试，避免瞬时失败导致客户端登录失败。
 pub async fn api_login(
     http: &reqwest::Client,
     base_url: &str,
@@ -75,24 +81,46 @@ pub async fn api_login(
     password: &str,
 ) -> Result<String, ApiError> {
     let url = format!("{}/api/login", base_url.trim_end_matches('/'));
-    let resp = http
-        .post(&url)
-        .json(&json!({ "email": email, "password": password }))
-        .send()
-        .await
-        .map_err(|e| ApiError::new(0, format!("登录请求失败: {}", e)))?;
-    let status = resp.status().as_u16() as i64;
-    let text = resp.text().await.unwrap_or_default();
-    let env: Envelope = serde_json::from_str(&text)
-        .map_err(|_| ApiError::new(status, format!("登录响应解析失败: {}", truncate(&text))))?;
-    if env.code != 200 {
-        return Err(ApiError::new(env.code, env.message));
+    let mut attempt = 0u32;
+    loop {
+        let res: Result<String, ApiError> = async {
+            let resp = http
+                .post(&url)
+                .json(&json!({ "email": email, "password": password }))
+                .send()
+                .await
+                .map_err(|e| ApiError::new(0, format!("登录请求失败: {}", e)))?;
+            let status = resp.status().as_u16() as i64;
+            let text = resp.text().await.unwrap_or_default();
+            let env: Envelope = serde_json::from_str(&text).map_err(|_| {
+                ApiError::new(status, format!("登录响应解析失败: {}", truncate(&text)))
+            })?;
+            if env.code != 200 {
+                return Err(ApiError::new(env.code, env.message));
+            }
+            env.data
+                .get("token")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .ok_or_else(|| ApiError::new(500, "登录响应缺少 token"))
+        }
+        .await;
+
+        match res {
+            Ok(t) => return Ok(t),
+            Err(e) if (e.transient() || e.code >= 500) && attempt < 3 => {
+                attempt += 1;
+                warn!(
+                    "登录接口临时失败（第 {} 次重试，{}ms 后）: {}",
+                    attempt,
+                    400 * attempt as u64,
+                    e
+                );
+                tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    env.data
-        .get("token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| ApiError::new(500, "登录响应缺少 token"))
 }
 
 /// 邮件列表查询参数（对应 `/api/email/list`）。
@@ -240,6 +268,9 @@ impl ApiClient {
         // 共最多 3 轮重新登录。
         let mut relogins: u32 = 0;
         let mut same_token_retries: u32 = 0;
+        let mut server_retries: u32 = 0;
+        // 发信接口不重试，避免响应丢失时重复投递（改由 SMTP 451 让客户端重试）
+        let retry_server = path != "/api/email/send";
         loop {
             let token = self.current_token().await?;
             let url = format!("{}{}", self.base_url, path);
@@ -258,10 +289,24 @@ impl ApiClient {
             if let Some(b) = body {
                 req = req.header(CONTENT_TYPE, "application/json").json(b);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| ApiError::new(0, format!("请求 {} 失败: {}", path, e)))?;
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if retry_server && server_retries < 5 {
+                        server_retries += 1;
+                        let delay = (300u64 * 2u64.pow(server_retries.min(4) as u32)).min(3000);
+                        warn!(
+                            "请求 {} 网络错误（{}），{}ms 后重试",
+                            path,
+                            e,
+                            delay
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        continue;
+                    }
+                    return Err(ApiError::new(0, format!("请求 {} 失败: {}", path, e)));
+                }
+            };
             let status = resp.status().as_u16() as i64;
             let text = resp.text().await.unwrap_or_default();
 
@@ -270,14 +315,41 @@ impl ApiClient {
             let env = match parsed {
                 Ok(e) => e,
                 Err(_) => {
+                    // 非 JSON 响应（Cloudflare 5xx / 1102 等）：退避重试（发信除外）
+                    if retry_server && status >= 500 && server_retries < 5 {
+                        server_retries += 1;
+                        let delay = (300u64 * 2u64.pow(server_retries.min(4) as u32)).min(3000);
+                        warn!(
+                            "{} 返回 {}（非 JSON），{}ms 后重试",
+                            path,
+                            status,
+                            delay
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        continue;
+                    }
                     return Err(ApiError::new(
                         status,
                         format!("响应解析失败(status={}): {}", status, truncate(&text)),
-                    ))
+                    ));
                 }
             };
             if env.code == 200 {
                 return Ok(env.data);
+            }
+            // 云端临时故障（503 等）：退避重试（发信等 POST 不重试，避免重复投递）
+            if retry_server && (matches!(env.code, 502 | 503 | 504) || status >= 500) && server_retries < 5 {
+                server_retries += 1;
+                let delay = (300u64 * 2u64.pow(server_retries.min(4) as u32)).min(3000);
+                warn!(
+                    "{} 返回 {}（{}），{}ms 后重试",
+                    path,
+                    status,
+                    env.code,
+                    delay
+                );
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                continue;
             }
             let is_auth = env.code == 401 || status == 401;
             if !is_auth {

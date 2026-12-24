@@ -405,17 +405,31 @@ impl Session {
                         .await?;
                 }
                 Err(e) => {
-                    warn!(
-                        "SMTP 发信失败（cloud-mail 接口）: {} -> {} — {}",
-                        self.mail_from.as_deref().unwrap_or(""),
-                        self.rcpt_to.join(","),
-                        sanitize_one_line(&e.message)
-                    );
-                    self.send(&format!(
-                        "550 5.0.0 Send failed: {}\r\n",
-                        sanitize_one_line(&e.message)
-                    ))
-                    .await?;
+                    if e.transient() {
+                        warn!(
+                            "SMTP 发信临时失败（云端临时故障，已返回 451 让客户端重试）: {} -> {} — {}",
+                            self.mail_from.as_deref().unwrap_or(""),
+                            self.rcpt_to.join(","),
+                            sanitize_one_line(&e.message)
+                        );
+                        self.send(&format!(
+                            "451 4.3.0 Temporary failure, please retry: {}\r\n",
+                            sanitize_one_line(&e.message)
+                        ))
+                        .await?;
+                    } else {
+                        warn!(
+                            "SMTP 发信失败（cloud-mail 接口）: {} -> {} — {}",
+                            self.mail_from.as_deref().unwrap_or(""),
+                            self.rcpt_to.join(","),
+                            sanitize_one_line(&e.message)
+                        );
+                        self.send(&format!(
+                            "550 5.0.0 Send failed: {}\r\n",
+                            sanitize_one_line(&e.message)
+                        ))
+                        .await?;
+                    }
                 }
             },
             Err(msg) => {

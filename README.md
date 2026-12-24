@@ -494,9 +494,16 @@ SUBMISSION_ADDR=:1587
 10. **序号规则**：IMAP 序号按 `emailId` 升序，UID 即 `emailId`，`UIDVALIDITY` 固定为 1。
 11. **已发送副本**：回复/发信时 cloud-mail 会自动记录 `Sent`（`type=1`），客户端无需 `APPEND`。
 12. **Turnstile**：站点开启登录人机验证时，`/api/login` 会要求 `token`，透传登录不可用，需先关闭登录验证。
-13. **大邮箱首次打开较慢**：文件夹的邮件会分页拉入内存（每页 50 封，`full=1`）。实测聚合收件箱 2100+ 封
-    首次 `STATUS`/`SELECT` 约 10 秒（约 40+ 次分页请求），之后命中内存快照；单个邮箱文件夹（`<地址>`）
-    只拉该邮箱的邮件。内存占用随邮件数量增长，超大邮箱建议用单邮箱模式（`邮箱*`）或只选需要的文件夹。
+13. **大邮箱与云端限流（`error code: 1102`）**：列表快照用摘要接口（`full=0`，每页 50 封），
+    正文/附件元信息在 `FETCH` 时才按 `emailId` 并发补齐（带缓存）。但 cloud-mail 的 Cloudflare
+    Worker 在单次请求里序列化大量带正文的邮件时会间歇性返回 `503 / error code: 1102`（超出 Worker
+    资源限制，实测 `full=1` 约 1.9MB/页时常见，`full=0` 偶发）。桥接的处理：
+    - 非发信接口的 5xx / 网络错误自动退避重试（最多 5 次，日志 `…ms 后重试`）；
+    - `/api/login` 也带 3 次退避重试；
+    - 发信不重试（避免重复投递），云端临时故障时返回 SMTP `451 4.3.0`，客户端会自动重试/存入发件箱；
+    - 轮询遇错退避（60s→300s），不再每 30s 硬拨。
+    另外 `STATUS`/`SELECT` 首次仍需分页拉全列表（聚合收件箱 2100+ 封约 44 页，实测 10～15 秒）；
+    `SEARCH BODY/TEXT` 仅匹配摘要里的正文前 300 字符（要全文搜索请用 Web 端）。
 14. **网页版与 IMAP/SMTP 同时登录**：cloud-mail 的登录态存在 KV 里（每用户最多保留 11 个 token，
    且 KV 最终一致），网页登录 / 多设备登录可能把桥接的 token 挤掉。桥接遇到 401 会先用原 token
     短暂重试、再自动重新登录并重试（最多 3 轮，日志会打印 `登录态失效（401）…`），**无需重启**；
@@ -510,7 +517,7 @@ SUBMISSION_ADDR=:1587
 | --- | --- |
 | 登录（IMAP/SMTP 透传） | `POST /api/login`（用户名 = cloud-mail 邮箱；`邮箱*` 仅桥接层去掉 `*`） |
 | 邮箱账号列表 | `GET /api/account/list` |
-| `SELECT` / `STATUS` / `FETCH` / 轮询 | `GET /api/email/list`（`type`、`timeSort`、`emailId` 游标、`size≤50`、`full=1`；聚合文件夹 `allReceive=1`，单邮箱文件夹 `accountId=<id>&allReceive=0`） |
+| `SELECT` / `STATUS` / `FETCH` / 轮询 | `GET /api/email/list`（`type`、`timeSort`、`emailId` 游标、`size≤50`；列表/轮询用 `full=0` 摘要，`FETCH` 渲染时按 id 用 `full=1` 单条补齐；聚合文件夹 `allReceive=1`，单邮箱文件夹 `accountId=<id>&allReceive=0`） |
 | 标记已读 / `STORE +FLAGS (\Seen)` | `PUT /api/email/read` |
 | 星标 `\Flagged` | `POST /api/star/add`、`DELETE /api/star/cancel` |
 | `EXPUNGE` / `CLOSE` | `DELETE /api/email/delete` |

@@ -108,6 +108,9 @@ pub struct EmailItem {
     pub att_list: Vec<AttRow>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub list_text: String,
+    /// 是否为列表摘要（`full=0`）数据：渲染前需按 emailId 补齐完整记录；不参与反序列化
+    #[serde(skip)]
+    pub partial: bool,
 }
 
 /// 地址项（`recipient`/`cc`/`bcc` JSON 中的元素）。

@@ -831,6 +831,34 @@ impl Session {
             FetchItem::Rfc822 | FetchItem::Rfc822Text => true,
             _ => false,
         });
+        // 快照里是摘要（full=0）；若本次 FETCH 需要 ENVELOPE/BODYSTRUCTURE/SIZE/正文/头，
+        // 先并发预取所有涉及的完整记录（FLAGS/UID/INTERNALDATE 不会发云端请求）。
+        let need_full_item = items.iter().any(|it| {
+            matches!(
+                it,
+                FetchItem::Envelope
+                    | FetchItem::BodyStructure
+                    | FetchItem::Rfc822Size
+                    | FetchItem::Body { .. }
+                    | FetchItem::Rfc822
+                    | FetchItem::Rfc822Header
+                    | FetchItem::Rfc822Text
+            )
+        });
+        if need_full_item {
+            let mut want: Vec<EmailItem> = Vec::new();
+            for (_, uid) in &entries {
+                if let Ok(idx) = snap.items.binary_search_by_key(uid, |i| i.email_id) {
+                    let it = &snap.items[idx];
+                    if it.partial {
+                        want.push(it.clone());
+                    }
+                }
+            }
+            if !want.is_empty() {
+                store.prefetch_full(&want).await;
+            }
+        }
 
         for (seq, uid) in entries {
             let item = match snap.items.binary_search_by_key(&uid, |i| i.email_id) {
@@ -840,10 +868,23 @@ impl Session {
             if mark_seen {
                 let _ = store.set_seen(&[uid]).await;
             }
-            let rendered = if need_full {
-                store.render(&item).await
+            // 需要元数据/正文时用完整记录渲染（已在上面并发预取，命中缓存很快）
+            let full_item: Option<Arc<EmailItem>> = if need_full_item {
+                match store.full_item(&item).await {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        warn!("补齐邮件 {} 完整记录失败（{}），使用摘要渲染", uid, e);
+                        None
+                    }
+                }
             } else {
-                store.render_meta(&item).await
+                None
+            };
+            let src: &EmailItem = full_item.as_deref().unwrap_or(&item);
+            let rendered = if need_full {
+                store.render(src).await
+            } else {
+                store.render_meta(src).await
             };
 
             let mut out: Vec<u8> = Vec::with_capacity(512);

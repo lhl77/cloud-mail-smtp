@@ -92,6 +92,8 @@ pub struct Store {
     rendered: Mutex<HashMap<u64, Arc<Rendered>>>,
     /// 轻量渲染缓存（不含附件内容，用于 ENVELOPE/BODYSTRUCTURE/RFC822.SIZE）
     meta: Mutex<HashMap<u64, Arc<Rendered>>>,
+    /// 完整邮件记录缓存（快照保存的是 `full=0` 摘要，渲染前按 emailId 补齐）
+    full_items: Mutex<HashMap<u64, Arc<EmailItem>>>,
     notify: tokio::sync::watch::Sender<u64>,
     refresh_lock: tokio::sync::Mutex<()>,
     r2_domain: RwLock<Option<String>>,
@@ -111,6 +113,7 @@ impl Store {
             deleted: Mutex::new(HashSet::new()),
             rendered: Mutex::new(HashMap::new()),
             meta: Mutex::new(HashMap::new()),
+            full_items: Mutex::new(HashMap::new()),
             notify,
             refresh_lock: tokio::sync::Mutex::new(()),
             r2_domain: RwLock::new(r2_domain),
@@ -322,7 +325,8 @@ impl Store {
                 .email_list(&self.query(key, 0, 50, 0))
                 .await?;
             total = newest.total;
-            for it in newest.list {
+            for mut it in newest.list {
+                it.partial = true;
                 upsert_item(&mut items, it);
             }
 
@@ -336,7 +340,8 @@ impl Store {
                         break;
                     }
                     cursor = resp.list.last().map(|i| i.email_id).unwrap_or(cursor);
-                    for it in resp.list {
+                    for mut it in resp.list {
+                        it.partial = true;
                         upsert_item(&mut items, it);
                     }
                     if n < 50 {
@@ -371,7 +376,8 @@ impl Store {
         Ok(changed)
     }
 
-    /// 构造列表查询：`account_id = None` 时聚合全部账号（allReceive=1）。
+    /// 构造列表查询（默认摘要 `full=0`，大幅降低云端 CPU 与响应体大小）。
+    /// `account_id = None` 时聚合全部账号（allReceive=1）。
     fn query(&self, key: FolderKey, email_id: u64, size: u32, time_sort: i32) -> EmailQuery {
         EmailQuery {
             kind: key.kind.kind(),
@@ -379,12 +385,78 @@ impl Store {
             time_sort,
             email_id,
             size,
-            full: true,
+            full: false,
             ..Default::default()
         }
     }
 
-    /// 全量拉取某文件夹全部邮件（50 封一页，desc 游标分页），返回 `(列表, total)`。
+    /// 按 emailId 取完整邮件记录（`full=1`）。
+    /// 利用降序游标（`emailId < id+1` 的第一条）定位指定邮件；失败时回退摘要克隆。
+    pub async fn full_item(&self, item: &EmailItem) -> Result<Arc<EmailItem>, ApiError> {
+        if !item.partial {
+            return Ok(Arc::new(item.clone()));
+        }
+        if let Some(it) = self.full_items.lock().unwrap().get(&item.email_id).cloned() {
+            return Ok(it);
+        }
+        let kind = if item.kind == 1 {
+            MailboxKind::Sent
+        } else {
+            MailboxKind::Inbox
+        };
+        let key = FolderKey {
+            kind,
+            account_id: None,
+        };
+        let mut q = self.query(key, item.email_id.saturating_add(1), 1, 0);
+        q.full = true;
+        let resp = self.api.email_list(&q).await?;
+        let found = resp.list.into_iter().find(|e| e.email_id == item.email_id);
+        let full = match found {
+            Some(mut it) => {
+                it.partial = false;
+                Arc::new(it)
+            }
+            None => {
+                // 退化情况（并发删除/游标未命中）：用摘要数据渲染，至少不报错
+                warn!(
+                    "补齐邮件 {} 的完整记录失败（可能已被删除），改用摘要数据渲染",
+                    item.email_id
+                );
+                return Ok(Arc::new(item.clone()));
+            }
+        };
+        {
+            // 避免无限增长：缓存过大时清空重建
+            let mut c = self.full_items.lock().unwrap();
+            if c.len() >= 3000 {
+                c.clear();
+            }
+            c.insert(item.email_id, full.clone());
+        }
+        Ok(full)
+    }
+
+    /// 并发预取一批邮件的完整记录（IMAP FETCH 前调用，避免逐封串行请求）。
+    pub async fn prefetch_full(self: &Arc<Self>, items: &[EmailItem]) {
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut set = tokio::task::JoinSet::new();
+        for it in items {
+            if !it.partial {
+                continue;
+            }
+            let me = self.clone();
+            let it = it.clone();
+            let sem = sem.clone();
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let _ = me.full_item(&it).await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    /// 全量拉取某文件夹全部邮件（50 封一页，desc 游标分页，摘要），返回 `(列表, total)`。
     async fn fetch_all(&self, key: FolderKey) -> Result<(Vec<EmailItem>, u64), ApiError> {
         let mut all: Vec<EmailItem> = Vec::new();
         let mut cursor: u64 = 0;
@@ -397,7 +469,10 @@ impl Store {
             }
             let n = resp.list.len();
             cursor = resp.list.last().map(|i| i.email_id).unwrap_or(cursor);
-            all.extend(resp.list);
+            for mut it in resp.list {
+                it.partial = true;
+                all.push(it);
+            }
             if n < 50 {
                 break;
             }
@@ -614,19 +689,26 @@ impl Store {
         if key.is_empty() {
             return None;
         }
-        let map = self.snapshots.read().unwrap();
-        for snap in map.values() {
-            // 从新到旧找
-            if let Some(it) = snap
-                .items
-                .iter()
-                .rev()
-                .find(|i| i.msgid_keys().iter().any(|k| k == &key))
-            {
-                return Some(it.email_id);
+        {
+            let map = self.snapshots.read().unwrap();
+            for snap in map.values() {
+                // 从新到旧找（快照是摘要，通常没有 messageId，仅能匹配合成 key）
+                if let Some(it) = snap
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|i| i.msgid_keys().iter().any(|k| k == &key))
+                {
+                    return Some(it.email_id);
+                }
             }
         }
-        None
+        // 已补齐的完整记录里找（用户看过原邮件后其 messageId 已在缓存中）
+        let cache = self.full_items.lock().unwrap();
+        cache
+            .values()
+            .find(|i| i.msgid_keys().iter().any(|k| k == &key))
+            .map(|i| i.email_id)
     }
 
     /// 调用 `/api/email/send` 发信，随后触发已缓存快照的刷新与通知。
@@ -675,6 +757,7 @@ impl Store {
                 let full = tick % 10 == 0;
                 let keys: Vec<FolderKey> =
                     me.snapshots.read().unwrap().keys().copied().collect();
+                let mut errs = 0u32;
                 for key in keys {
                     match me.refresh_mailbox(key, full).await {
                         Ok(true) => {
@@ -682,8 +765,17 @@ impl Store {
                             me.signal();
                         }
                         Ok(false) => {}
-                        Err(e) => warn!("轮询 {} 失败: {}", key.kind.name(), e),
+                        Err(e) => {
+                            warn!("轮询 {} 失败: {}", key.kind.name(), e);
+                            errs += 1;
+                        }
                     }
+                }
+                // 云端临时故障（如 Cloudflare 1102/503）时退避，避免持续打扰云端
+                if errs > 0 {
+                    let secs = (30u64 * 2u64.pow(errs.min(4))).min(300);
+                    warn!("本轮轮询 {} 个失败，{} 秒后重试", errs, secs);
+                    tokio::time::sleep(Duration::from_secs(secs)).await;
                 }
             }
         })
