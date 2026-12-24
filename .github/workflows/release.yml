@@ -21,12 +21,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux x86_64：musl 静态（任意发行版可用）与 gnu（较老的 glibc 基线，用 ubuntu-22.04 构建）
+          # Linux x86_64：静态 musl 二进制，任意发行版直接运行
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             apt: musl-tools
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
           # Linux arm64：树莓派 / ARM VPS（用 cross 交叉编译出静态 musl）
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest

@@ -31,8 +31,7 @@
 
 | 平台 | Release 资产 | 说明 |
 | --- | --- | --- |
-| Linux x86_64 | `cloud-mail-smtp-v<版本>-x86_64-linux-musl.tar.gz` | 静态链接，任意 x86_64 Linux 直接运行（**推荐**） |
-| Linux x86_64 | `cloud-mail-smtp-v<版本>-x86_64-linux-gnu.tar.gz` | 动态链接 glibc（Ubuntu 22.04+ / Debian 12+ / RHEL 9+） |
+| Linux x86_64 | `cloud-mail-smtp-v<版本>-x86_64-linux-musl.tar.gz` | 静态链接，任意 x86_64 Linux 直接运行 |
 | Linux arm64 | `cloud-mail-smtp-v<版本>-aarch64-linux-musl.tar.gz` | 静态链接，树莓派 / ARM VPS |
 | macOS arm64 | `cloud-mail-smtp-v<版本>-aarch64-apple-darwin.tar.gz` | Apple Silicon |
 | 通用 | `config.env.example`、`SHA256SUMS` | 配置模板与全部资产的 SHA-256 校验和 |
@@ -80,7 +79,7 @@ docker run -d --name cloud-mail-smtp --restart unless-stopped \
 
 ```bash
 cargo build --release            # 产物 target/release/cloud-mail-smtp
-./scripts/build-dist.sh          # 生成 dist/（检测到 podman/docker 时同时构建静态 musl 版）
+./scripts/build-dist.sh          # 用 podman/docker 构建静态 musl 版到 dist/
 ```
 
 ---
