@@ -3,6 +3,96 @@
 用 Rust 编写的 **IMAP / SMTP 桥接程序**：让 Thunderbird、Foxmail、Apple Mail（macOS / iOS）等标准邮件客户端，
 通过常规的 IMAP + SMTP 协议使用部署在 Cloudflare Workers 上的 [cloud-mail](https://github.com/maillab/cloud-mail)。
 
+<!-- PROJECT SHIELDS -->
+
+[![Contributors][contributors-shield]][contributors-url]
+[![Forks][forks-shield]][forks-url]
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![MIT License][license-shield]][license-url]
+[![Release][release-shield]][release-url]
+
+<!-- PROJECT HEADER -->
+
+<br />
+
+<p align="center">
+  <h3 align="center">cloud-mail-smtp</h3>
+  <p align="center">
+    cloud-mail 的 IMAP / SMTP 桥接：单文件、无状态、下载即用
+    <br />
+    <a href="https://github.com/lhl77/cloud-mail-smtp#上手指南"><strong>探索本项目的文档 »</strong></a>
+    <br />
+    <br />
+    <a href="https://github.com/lhl77/cloud-mail-smtp/releases">查看 Releases</a>
+    ·
+    <a href="https://github.com/lhl77/cloud-mail-smtp/issues">报告 Bug</a>
+    ·
+    <a href="https://github.com/lhl77/cloud-mail-smtp/issues">提出新特性</a>
+  </p>
+</p>
+
+本篇 README.md 面向开发者（部署者 / 使用者 / 贡献者）。只想赶快用起来的话，直接跳到 [上手指南](#上手指南)。
+
+## 目录
+
+- [上手指南](#上手指南)
+  - [开发前的配置要求](#开发前的配置要求)
+  - [安装步骤](#安装步骤)
+    - [方式一：下载 Release 二进制（推荐）](#方式一下载-release-二进制推荐)
+    - [方式二：Docker](#方式二docker)
+    - [方式三：从源码构建](#方式三从源码构建)
+  - [配置](#配置)
+    - [配置项](#配置项)
+    - [最小可用配置](#最小可用配置)
+    - [默认监听端口](#默认监听端口)
+  - [登录与邮箱文件夹](#登录与邮箱文件夹)
+    - [两种模式](#两种模式)
+  - [客户端配置](#客户端配置)
+- [文件目录说明](#文件目录说明)
+- [开发的架构](#开发的架构)
+  - [工作方式](#工作方式)
+- [部署](#部署)
+  - [systemd](#systemd)
+  - [Docker](#docker)
+  - [可选：Fly.io](#可选flyio)
+  - [TLS 与 DNS](#tls-与-dns)
+    - [用宝塔面板申请证书](#用宝塔面板申请证书)
+    - [用 nginx 反代（TLS 终止在 nginx）](#用-nginx-反代tls-终止在-nginx)
+- [支持的功能](#支持的功能)
+  - [IMAP（IMAP4rev1）](#imapimap4rev1)
+  - [SMTP](#smtp)
+- [不支持的能力](#不支持的能力)
+- [限制与注意事项](#限制与注意事项)
+- [与 cloud-mail 接口的映射](#与-cloud-mail-接口的映射)
+  - [报文渲染](#报文渲染)
+- [使用到的框架](#使用到的框架)
+- [贡献者](#贡献者)
+  - [如何参与开源项目](#如何参与开源项目)
+  - [本地联调（不需要真实 cloud-mail）](#本地联调不需要真实-cloud-mail)
+- [版本控制](#版本控制)
+  - [发布 Release](#发布-release)
+- [作者](#作者)
+- [版权说明](#版权说明)
+- [鸣谢](#鸣谢)
+
+---
+
+## 上手指南
+
+### 开发前的配置要求
+
+1. 一个已部署的 [cloud-mail](https://github.com/maillab/cloud-mail) 站点（Cloudflare Workers + D1 + KV + R2），
+   以及可登录的 cloud-mail 账号（邮箱 + 密码）
+2. 一台能运行本程序的机器（本机 / VPS / 树莓派 / Docker / Fly.io），并能放行监听端口
+3. 公网使用时还需要：
+   - 指向运行主机的域名（如 `imap.example.com`、`smtp.example.com`）
+   - 覆盖这两个域名的 TLS 证书（Let's Encrypt 即可）
+4. 从源码构建需要 Rust 1.75+
+5. **不需要** cloud-mail 的 API Key：IMAP / SMTP 登录密码就是 cloud-mail 登录密码
+
+项目特性：
+
 - **账号透传**：客户端直接用 cloud-mail 账号邮箱 + 密码登录，不再单独设置桥接账号
 - **单邮箱 / 多邮箱文件夹**：用户名 `user@example.com*` 只登录该单个邮箱；`user@example.com` 则按“文件夹”展示账号下的全部邮箱
 - **下载即用**：单文件静态二进制（musl），无运行时依赖；同包附带 `config.env.example`
@@ -10,26 +100,9 @@
 - **不绕过 cloud-mail 限制**：发信走 `/api/email/send`，复用权限、发件次数、站内 / Cloudflare Email Sending / Resend 渠道
 - **完全无状态**：实时翻译为 cloud-mail HTTP 接口，不写任何本地文件 / 数据库，仅内存快照
 
-## 目录
+### 安装步骤
 
-- [快速开始](#快速开始)
-- [工作方式](#工作方式)
-- [登录与邮箱文件夹](#登录与邮箱文件夹)
-- [配置](#配置)
-- [客户端配置](#客户端配置)
-- [TLS 与 DNS](#tls-与-dns)
-- [部署](#部署)
-- [支持的功能](#支持的功能)
-- [不支持的能力](#不支持的能力)
-- [限制与注意事项](#限制与注意事项)
-- [与 cloud-mail 接口的映射](#与-cloud-mail-接口的映射)
-- [开发与发布](#开发与发布)
-
----
-
-## 快速开始
-
-### 方式一：下载 Release 二进制（推荐）
+#### 方式一：下载 Release 二进制（推荐）
 
 从 GitHub Releases 下载对应平台的压缩包，解压后得到 `cloud-mail-smtp` 和 `config.env.example`：
 
@@ -46,7 +119,7 @@
 ```bash
 # 资产名不带版本号，版本由 Release 标签体现
 TARGET=x86_64-unknown-linux-musl
-BASE=https://github.com/<owner>/cloud-mail-smtp/releases/latest/download
+BASE=https://github.com/lhl77/cloud-mail-smtp/releases/latest/download
 
 curl -LO $BASE/cloud-mail-smtp-$TARGET.tar.gz
 tar -xzf cloud-mail-smtp-$TARGET.tar.gz     # 解压出 cloud-mail-smtp 与 config.env.example
@@ -63,10 +136,10 @@ vi config.env     # 一般只需填 CLOUD_MAIL_BASE_URL；登录用 cloud-mail �
 本机用 `scripts/build-dist.sh` 构建的产物在 `dist/`（不入 git，与 Release 同名同结构）：
 `cloud-mail-smtp`（裸二进制）、`cloud-mail-smtp.tar.gz`、`config.env.example`、`SHA256SUMS`。
 
-### 方式二：Docker
+#### 方式二：Docker
 
 ```bash
-git clone https://github.com/<owner>/cloud-mail-smtp.git && cd cloud-mail-smtp
+git clone https://github.com/lhl77/cloud-mail-smtp.git && cd cloud-mail-smtp
 cp config.env.example config.env && vi config.env
 
 docker build -t cloud-mail-smtp:local .
@@ -77,7 +150,7 @@ docker run -d --name cloud-mail-smtp --restart unless-stopped \
   cloud-mail-smtp:local --no-config
 ```
 
-### 方式三：从源码构建
+#### 方式三：从源码构建
 
 需要 Rust 1.75+：
 
@@ -86,29 +159,7 @@ cargo build --release            # 产物 target/release/cloud-mail-smtp
 ./scripts/build-dist.sh          # 用 podman/docker 构建静态 musl 版到 dist/
 ```
 
----
-
-## 工作方式
-
-```
-┌────────────────────┐   IMAP 993 / SMTP 465·587   ┌────────────────────┐   HTTPS /api/*   ┌──────────────────────────┐
-│  邮件客户端         │ ───────────────────────────► │  cloud-mail-smtp   │ ───────────────► │  cloud-mail (CF Workers) │
-│  Thunderbird 等     │ ◄─────────────────────────── │  (本程序, 单二进制)  │ ◄─────────────── │  D1 / KV / R2            │
-└────────────────────┘                             └────────────────────┘                  └──────────────────────────┘
-```
-
-Cloudflare Workers 不能监听公网 TCP 端口（`cloudflare:sockets` 的 `connect()` 只能**出站**；入站 TCP 需要
-Spectrum / Workers 付费方案，且 Pro/Business 的 Spectrum 不终止 TLS），因此协议翻译交给部署在你自己的机器
-（或免费 VPS / 树莓派）上的这个桥接程序完成。
-
-程序**完全无状态**：不做本地存储，不写任何状态文件，不需要挂载持久化卷（重启即丢的只有会话内
-`\Deleted` 标记）。每个 IMAP/SMTP 操作实时翻译为 cloud-mail 的 HTTP 接口
-（接口文档：<https://docs.skymail.ink/api/api-doc>，字段以 cloud-mail 源码 `mail-worker/src/api/*.js` 为准），
-只在内存中缓存邮件快照。
-
----
-
-## 配置
+### 配置
 
 配置来源优先级（高 → 低）：
 
@@ -130,7 +181,7 @@ cloud-mail-smtp [-c, --config <FILE>] [--no-config] [-V, --version] [-h, --help]
 > 找不到配置文件、或任一监听端口无法绑定（被占用 / 无权限），程序都会**直接报错并以退出码 1 退出**。
 > 启动时会先绑定全部监听端口，不会带着“部分监听”继续跑。
 
-### 配置项
+#### 配置项
 
 登录账号不在配置文件里：客户端直接使用 cloud-mail 账号邮箱 + 密码（见 [登录与邮箱文件夹](#登录与邮箱文件夹)）。
 
@@ -146,15 +197,13 @@ cloud-mail-smtp [-c, --config <FILE>] [--no-config] [-V, --version] [-h, --help]
 | `SUBMISSION_ADDR` |  | 提交端口，默认 `:587`，始终为「明文 + STARTTLS（有证书时）」；置空禁用 |
 | `IMAP_PLAIN_ADDR` / `SMTP_PLAIN_ADDR` |  | 额外的明文监听（带 STARTTLS 能力），用于 Fly.io / 反代等场景 |
 | `TLS_CERT` / `TLS_KEY` |  | PEM 证书与私钥路径；不填则所有监听为明文 |
-| `POLL_INTERVAL` |  | 轮询 cloud-mail 新邮件的间隔，默认 `60s`（内部最小 5s）；
-若 D1 配额紧张可调到 `2m`～`5m` |
-| `FULL_SYNC_INTERVAL` |  | 全量同步间隔，默认 `24h`：到期后**大文件夹也整表重拉**（保证网页端删除/旧邮件标志变化都同步）；`0` 关闭；支持 `s/m/h/d` |
+| `POLL_INTERVAL` |  | 轮询 cloud-mail 新邮件的间隔，默认 `60s`（内部最小 5s）；若 D1 配额紧张可调到 `2m`～`5m` |
+| `FULL_SYNC_INTERVAL` |  | 全量同步间隔，默认 `24h`：到期后**大文件夹也整表重拉**（保证网页端删除 / 旧邮件标志变化都同步）；`0` 关闭；支持 `s/m/h/d` |
 | `MAX_MESSAGE_SIZE` |  | 单封邮件上限，默认 25MB |
 | `R2_DOMAIN` |  | 附件直链域名；不填自动读取 `/api/setting/websiteConfig` 的 `r2Domain` |
-| `RUST_LOG` |  | 日志级别，默认 `info`。日志格式为 `HH:MM:SS LEVEL 消息`（本地时间，
-无 emoji）；仅在交互式终端输出 ANSI 颜色，重定向 / docker / systemd 下为纯文本 |
+| `RUST_LOG` |  | 日志级别，默认 `info`。日志格式为 `HH:MM:SS LEVEL 消息`（本地时间，无 emoji）；仅在交互式终端输出 ANSI 颜色，重定向 / docker / systemd 下为纯文本 |
 
-### 最小可用配置
+#### 最小可用配置
 
 ```ini
 CLOUD_MAIL_BASE_URL=https://mail.example.com
@@ -163,7 +212,7 @@ BRIDGE_DOMAIN=mail.example.com
 
 （登录用 cloud-mail 账号；其余均为可选）
 
-### 默认监听端口
+#### 默认监听端口
 
 不做任何 `*_ADDR` 配置时，程序会占用以下 3 个端口（均绑定 `0.0.0.0`）：
 
@@ -184,9 +233,7 @@ BRIDGE_DOMAIN=mail.example.com
 
 排查：`ss -lntp | grep -E ':(993|465|587)\b'`，释放占用进程或修改对应 `*_ADDR` / 将其置空。
 
----
-
-## 登录与邮箱文件夹
+### 登录与邮箱文件夹
 
 IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 
@@ -197,7 +244,7 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 
 用户名格式会校验：必须是一个合法邮箱（`local@domain`，域名至少含 `.`），最多一个 `*` 且只能在末尾。
 
-### 两种模式
+#### 两种模式
 
 | 登录名 | 模式 | 文件夹 |
 | --- | --- | --- |
@@ -219,9 +266,7 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 > 注意：若 cloud-mail 后台开启了「登录人机验证（Turnstile）」，`/api/login` 需要 `token`，
 > 桥接程序无法代为完成，这种站点需先关闭登录验证。
 
----
-
-## 客户端配置
+### 客户端配置
 
 | 客户端 | 收件服务器（IMAP） | 发件服务器（SMTP） | 认证 |
 | --- | --- | --- | --- |
@@ -237,7 +282,131 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 
 ---
 
-## TLS 与 DNS
+## 文件目录说明
+
+```text
+filetree
+├── Cargo.toml / Cargo.lock        工程与依赖锁定（release：LTO + strip）
+├── Dockerfile / .dockerignore    多阶段构建，运行期仅含二进制
+├── config.env.example            配置模板（KEY=VALUE）
+├── README.md                     本文档
+├── .github/workflows/release.yml 推送 v* 标签自动构建并发布 GitHub Release
+├── scripts/
+│   └── build-dist.sh             用 podman/docker 构建静态 musl 版到 dist/
+├── dev/
+│   ├── cm_mock.py                极简 mock cloud-mail 后端（本地联调）
+│   ├── e2e_test.py               协议层端到端测试（IMAP / SMTP 全流程）
+│   └── stdlib_test.py            imaplib / smtplib 兼容性冒烟
+├── src/
+│   ├── main.rs                   启动、命令行参数 / config.env 加载、TCP 监听与 TLS 握手、优雅退出
+│   ├── config.rs                 环境变量配置
+│   ├── api.rs                    cloud-mail HTTP 客户端（JWT 自动登录 / 刷新、接口封装）
+│   ├── model.rs                  cloud-mail 返回的数据结构（email / account / att）
+│   ├── store.rs                  账号、邮件快照、轮询、会话内 \Deleted、渲染缓存、发信
+│   ├── mime.rs                   把邮件记录渲染为 RFC 5322 / MIME，构造 ENVELOPE / BODYSTRUCTURE
+│   ├── imap.rs                   IMAP4rev1 服务端（词法分析、指令分发、IDLE）
+│   ├── smtp.rs                   SMTP 服务端（AUTH、DATA 解析、发信）
+│   ├── net.rs                    带缓冲的连接抽象、TLS 证书加载
+│   └── util.rs                   base64 / 日期 / 序列号集合 / quoted-printable 等工具
+└── dist/                         本机打包产物（不入 git，与 Release 同名同结构）
+```
+
+---
+
+## 开发的架构
+
+### 工作方式
+
+```text
+┌────────────────────┐   IMAP 993 / SMTP 465·587   ┌────────────────────┐   HTTPS /api/*   ┌──────────────────────────┐
+│  邮件客户端         │ ───────────────────────────► │  cloud-mail-smtp   │ ───────────────► │  cloud-mail (CF Workers) │
+│  Thunderbird 等     │ ◄─────────────────────────── │  (本程序, 单二进制)  │ ◄─────────────── │  D1 / KV / R2            │
+└────────────────────┘                             └────────────────────┘                  └──────────────────────────┘
+```
+
+Cloudflare Workers 不能监听公网 TCP 端口（`cloudflare:sockets` 的 `connect()` 只能**出站**；入站 TCP 需要
+Spectrum / Workers 付费方案，且 Pro/Business 的 Spectrum 不终止 TLS），因此协议翻译交给部署在你自己的机器
+（或免费 VPS / 树莓派）上的这个桥接程序完成。
+
+程序**完全无状态**：不做本地存储，不写任何状态文件，不需要挂载持久化卷（重启即丢的只有会话内
+`\Deleted` 标记）。每个 IMAP/SMTP 操作实时翻译为 cloud-mail 的 HTTP 接口
+（接口文档：<https://docs.skymail.ink/api/api-doc>，字段以 cloud-mail 源码 `mail-worker/src/api/*.js` 为准），
+只在内存中缓存邮件快照。
+
+模块划分见[文件目录说明](#文件目录说明)：`main.rs` 负责监听与连接分发，`imap.rs` / `smtp.rs` 是协议层，
+`store.rs` 是状态与缓存（快照、轮询、`\Deleted`、渲染缓存、发信），`mime.rs` 负责把 cloud-mail 的记录
+重新渲染成 RFC 5322 / MIME，`api.rs` 是对 cloud-mail HTTP 接口的封装（登录、401 自动重登、5xx 退避重试）。
+
+---
+
+## 部署
+
+### systemd
+
+`/etc/systemd/system/cloud-mail-smtp.service`：
+
+```ini
+[Unit]
+Description=cloud-mail IMAP/SMTP bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/cloud-mail-smtp/config.env
+ExecStart=/usr/local/bin/cloud-mail-smtp --no-config
+Restart=always
+RestartSec=5
+User=cloudmail
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo cp dist/cloud-mail-smtp /usr/local/bin/cloud-mail-smtp
+sudo chmod +x /usr/local/bin/cloud-mail-smtp
+sudo install -d /etc/cloud-mail-smtp
+sudo cp config.env.example /etc/cloud-mail-smtp/config.env && sudo vi /etc/cloud-mail-smtp/config.env
+sudo systemctl daemon-reload && sudo systemctl enable --now cloud-mail-smtp
+```
+
+### Docker
+
+见[上手指南 · 方式二：Docker](#方式二docker)。
+
+### 可选：Fly.io
+
+Fly.io 的 `tls` handler 会在边缘终止 TLS 再以明文转发，因此需要额外开启明文监听（配 `IMAP_PLAIN_ADDR` /
+`SMTP_PLAIN_ADDR` 或 `SUBMISSION_ADDR`），不要在 Fly 上配置 `TLS_CERT` / `TLS_KEY`：
+
+```toml
+# fly.toml 关键片段
+[[services]]
+  internal_port = 1143
+  protocol = "tcp"
+  [[services.ports]]
+    port = 993
+    handlers = ["tls", "proxy_proto"]   # 需按 Fly 文档补齐 proxy_proto 处理
+
+[[services]]
+  internal_port = 1587
+  protocol = "tcp"
+  [[services.ports]]
+    port = 587
+    handlers = ["tls"]
+```
+
+```ini
+IMAP_ADDR=
+SMTP_ADDR=
+IMAP_PLAIN_ADDR=:1143
+SUBMISSION_ADDR=:1587
+```
+
+（Fly 上用 secrets / env 注入配置，启动参数加 `--no-config`，或在镜像里放一份 `config.env`）
+
+### TLS 与 DNS
 
 需要一个覆盖 `imap.你的域名`（及 `smtp.你的域名`）的证书，Let's Encrypt 即可：
 
@@ -257,7 +426,7 @@ DNS 配置：
 
 未配置 `TLS_CERT` / `TLS_KEY` 时所有监听均为明文，仅适合本机或上游已有 TLS 终止代理的场景。
 
-### 用宝塔面板申请证书
+#### 用宝塔面板申请证书
 
 可以。宝塔的「SSL → Let's Encrypt」申请到的就是标准 PEM 证书，直接给桥接用：
 
@@ -300,7 +469,7 @@ DNS 配置：
    续期后需要重启：`systemctl restart cloud-mail-smtp`（可在宝塔「计划任务」里加一个续期后执行的 shell，
    或改用 certbot 的 `--deploy-hook "systemctl restart cloud-mail-smtp"`）。
 
-### 用 nginx 反代（TLS 终止在 nginx）
+#### 用 nginx 反代（TLS 终止在 nginx）
 
 也可以让 nginx 的 `stream` 模块做 TLS 终止，桥接只在 `127.0.0.1` 上跑明文，证书完全交给宝塔/nginx 管理
 （续期后 nginx reload 即生效，桥接不用重启）。
@@ -354,75 +523,6 @@ stream {
 - nginx 看到的来源地址都是 `127.0.0.1`（桥接日志里的客户端 IP 也是它），不影响功能。
 - 宝塔里直接改 `/www/server/nginx/conf/nginx.conf` 属于手工修改，升级 nginx 时需要确认配置仍保留。
 - 如果 nginx 没编 `stream` 模块，不能用这个方案；直接用桥接自己加载证书（前一小节）即可。
-
----
-
-## 部署
-
-### systemd
-
-`/etc/systemd/system/cloud-mail-smtp.service`：
-
-```ini
-[Unit]
-Description=cloud-mail IMAP/SMTP bridge
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-EnvironmentFile=/etc/cloud-mail-smtp/config.env
-ExecStart=/usr/local/bin/cloud-mail-smtp --no-config
-Restart=always
-RestartSec=5
-User=cloudmail
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo cp dist/cloud-mail-smtp /usr/local/bin/cloud-mail-smtp
-sudo chmod +x /usr/local/bin/cloud-mail-smtp
-sudo install -d /etc/cloud-mail-smtp
-sudo cp config.env.example /etc/cloud-mail-smtp/config.env && sudo vi /etc/cloud-mail-smtp/config.env
-sudo systemctl daemon-reload && sudo systemctl enable --now cloud-mail-smtp
-```
-
-### Docker
-
-见[快速开始 · 方式二](#方式二docker)。
-
-### 可选：Fly.io
-
-Fly.io 的 `tls` handler 会在边缘终止 TLS 再以明文转发，因此需要额外开启明文监听（配 `IMAP_PLAIN_ADDR` /
-`SMTP_PLAIN_ADDR` 或 `SUBMISSION_ADDR`），不要在 Fly 上配置 `TLS_CERT` / `TLS_KEY`：
-
-```toml
-# fly.toml 关键片段
-[[services]]
-  internal_port = 1143
-  protocol = "tcp"
-  [[services.ports]]
-    port = 993
-    handlers = ["tls", "proxy_proto"]   # 需按 Fly 文档补齐 proxy_proto 处理
-
-[[services]]
-  internal_port = 1587
-  protocol = "tcp"
-  [[services.ports]]
-    port = 587
-    handlers = ["tls"]
-```
-
-```ini
-IMAP_ADDR=
-SMTP_ADDR=
-IMAP_PLAIN_ADDR=:1143
-SUBMISSION_ADDR=:1587
-```
-
-（Fly 上用 secrets / env 注入配置，启动参数加 `--no-config`，或在镜像里放一份 `config.env`）
 
 ---
 
@@ -481,7 +581,8 @@ SUBMISSION_ADDR=:1587
 
 1. **文件夹是虚拟的**：文件夹对应 cloud-mail 的邮箱（账号）视图，没有新建 / 删除 / 重命名 / 移动 / `APPEND`；
    服务端也没有草稿箱，客户端“保存到草稿 / 移动到文件夹”会失败（通常退回本地草稿）。
-2. **不是真正的推送**：靠 `POLL_INTERVAL`（默认 60s）轮询 `GET /api/email/list`；变化会通过 `IDLE` 立即推给客户端。
+2. **不是真正的推送**：靠 `POLL_INTERVAL`（默认 60s）轮询新邮件；变化会通过 `IDLE` 立即推给客户端。
+   客户端主动同步（`NOOP` / `CHECK` / `SELECT` / `STATUS`）也会当场拉取最新邮件。
 3. **未读状态**：cloud-mail 只有“标记已读”（`PUT /api/email/read`），没有“标记未读”——桥接也不保留本地未读
    状态，清除 `\Seen` 直接返回 `NO`（见 [不支持的能力](#不支持的能力)）。已发送邮件（`type=1`）在 cloud-mail 里
    `unread` 默认为 0，桥接在 IMAP 侧统一按已读（`\Seen`）呈现。
@@ -512,7 +613,7 @@ SUBMISSION_ADDR=:1587
       仍失败时返回 SMTP `451 4.3.0`，客户端会自动重试/存入发件箱；永久性业务拒绝仍为 `550`；
     - 轮询对大文件夹（>200 封）**不再每 5 分钟全量重拉**，只做「最新一页 + 增量」同步，数量对不上才全量重建，
       大幅减少 D1 行读取（这是触发 `code=500` / 配额耗尽的主因）；默认轮询间隔 60s；
-    - 轮询遇错退避（60s→300s），不再每 30s 硬拨；
+    - 轮询遇错退避（60s→300s）；
     - 错误日志里的超长 SQL 会被压缩并截断到 ~300 字符，便于阅读。
 
     **减少 D1 行读取的具体做法**（重要：cloud-mail 的 `/api/email/list` 每次调用服务端都要跑一次
@@ -579,32 +680,39 @@ SUBMISSION_ADDR=:1587
 
 ---
 
-## 开发与发布
+## 使用到的框架
 
-```bash
-cargo test              # 单元测试（协议解析、MIME 渲染、工具函数）
-cargo build --release   # 发布构建（LTO + strip，单文件二进制）
-./scripts/build-dist.sh # 生成本地 dist/（与 Release 资产同名同结构）
-```
+- [Rust](https://www.rust-lang.org/)（2021 edition，rust-version 1.75）—— 单文件静态二进制（musl），无运行时依赖
+- [tokio](https://tokio.rs/) —— 异步运行时（TCP / TLS 监听、IMAP / SMTP 会话、轮询、并发分页）
+- [reqwest](https://docs.rs/reqwest/)（rustls）—— cloud-mail HTTP API 客户端
+- [serde](https://serde.rs/) / [serde_json](https://docs.rs/serde_json/) —— 数据结构与 JSON 解析
+- [chrono](https://docs.rs/chrono/) —— 日期时间解析与格式化
+- [mail-parser](https://docs.rs/mail-parser/) —— 解析客户端提交的 MIME 邮件
+- [rustls](https://github.com/rustls/rustls) / [tokio-rustls](https://docs.rs/tokio-rustls/) / rustls-pemfile —— TLS（隐式 TLS 与 STARTTLS）
+- [tracing](https://docs.rs/tracing/) / [tracing-subscriber](https://docs.rs/tracing-subscriber/) —— 日志（本地时间、无 emoji、终端着色可选）
+- [anyhow](https://docs.rs/anyhow/) / [thiserror](https://docs.rs/thiserror/) —— 错误处理
+- [base64](https://docs.rs/base64/) 与自实现的 quoted-printable / IMAP 解析工具（见 `src/util.rs`）
+- 上游服务：[cloud-mail](https://github.com/maillab/cloud-mail)（Cloudflare Workers + D1 / KV / R2）
+- 开发测试：[Python 标准库](https://docs.python.org/3/library/)（`imaplib` / `smtplib` / `http.server`）编写 `dev/` 下的 mock 与测试
 
-目录结构：
+---
 
-```
-src/
-  main.rs      启动、命令行参数 / config.env 加载、TCP 监听与 TLS 握手、优雅退出
-  config.rs    环境变量配置
-  api.rs       cloud-mail HTTP 客户端（JWT 自动登录/刷新、接口封装）
-  model.rs     cloud-mail 返回的数据结构（email / account / att）
-  store.rs     账号、邮件快照、轮询、会话内 \Deleted、渲染缓存、发信
-  mime.rs      把邮件记录渲染为 RFC 5322 / MIME，构造 ENVELOPE / BODYSTRUCTURE
-  imap.rs      IMAP4rev1 服务端（词法分析、指令分发、IDLE）
-  smtp.rs      SMTP 服务端（AUTH、DATA 解析、发信）
-  net.rs       带缓冲的连接抽象、TLS 证书加载
-  util.rs      base64 / 日期 / 序列号集合 / quoted-printable 等工具
-dev/           极简 mock cloud-mail 后端与协议层测试脚本
-scripts/       build-dist.sh（本地打包 dist/）
-.github/       release.yml（推送 v* 标签时自动构建并发布 GitHub Release）
-```
+## 贡献者
+
+本项目由 [lhl77](https://github.com/lhl77) 维护。欢迎提交 Issue 与 Pull Request；
+所有参与过本项目的人都记录在 GitHub 的[贡献者名单](https://github.com/lhl77/cloud-mail-smtp/graphs/contributors)中。
+
+### 如何参与开源项目
+
+贡献使开源社区成为一个学习、激励和创造的绝佳场所。你所作的任何贡献都是**非常感谢**的。
+
+1. Fork the Project
+2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
+3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
+4. Push to the Branch (`git push origin feature/AmazingFeature`)
+5. Open a Pull Request
+
+提交前请先跑通 `cargo test` 与 `dev/` 下的端到端测试（见下方「本地联调」）。
 
 ### 本地联调（不需要真实 cloud-mail）
 
@@ -628,6 +736,22 @@ python3 dev/e2e_test.py 1143 1250
 python3 dev/stdlib_test.py
 ```
 
+其他常用命令：
+
+```bash
+cargo test              # 单元测试（协议解析、MIME 渲染、工具函数）
+cargo build --release   # 发布构建（LTO + strip，单文件二进制）
+./scripts/build-dist.sh # 生成本地 dist/（与 Release 资产同名同结构）
+```
+
+---
+
+## 版本控制
+
+该项目使用 Git 进行版本管理，版本号遵循语义化版本（SemVer），以 `v*` 标签发布
+（当前版本 `v1.0.0`）。您可以在 [Releases](https://github.com/lhl77/cloud-mail-smtp/releases)
+参看当前可用版本与历史变更。
+
 ### 发布 Release
 
 `.github/workflows/release.yml` 在推送 `v*` 标签时自动构建并创建 GitHub Release：
@@ -642,6 +766,41 @@ git push origin main --tags
 
 ---
 
-## 许可
+## 作者
 
-MIT
+lhl77
+
+- GitHub: [@lhl77](https://github.com/lhl77)
+- 项目地址: [lhl77/cloud-mail-smtp](https://github.com/lhl77/cloud-mail-smtp)
+
+您也可以在[贡献者名单](https://github.com/lhl77/cloud-mail-smtp/graphs/contributors)中参看所有参与该项目的开发者。
+
+## 版权说明
+
+该项目签署了 MIT 授权许可，详情请参阅 [LICENSE](https://github.com/lhl77/cloud-mail-smtp/blob/main/LICENSE)（`Cargo.toml` 中声明 `license = "MIT"`）。
+
+> 上游 [cloud-mail](https://github.com/maillab/cloud-mail) 与其接口文档归其各自作者所有；本项目只是协议翻译层。
+
+## 鸣谢
+
+- [cloud-mail](https://github.com/maillab/cloud-mail) —— 提供邮件后端与 HTTP 接口
+- [Best_README_template](https://github.com/shaojintian/Best_README_template) —— 本 README 的结构模板
+- [othneildrew/Best-README-Template](https://github.com/othneildrew/Best-README-Template) —— 原版模板
+- [Img Shields](https://shields.io)
+- [Choose an Open Source License](https://choosealicense.com)
+- [Rust](https://www.rust-lang.org/) / [tokio](https://tokio.rs/) / [reqwest](https://docs.rs/reqwest/) / [mail-parser](https://docs.rs/mail-parser/) / [rustls](https://github.com/rustls/rustls) 等开源项目
+
+<!-- links -->
+
+[contributors-shield]: https://img.shields.io/github/contributors/lhl77/cloud-mail-smtp.svg?style=flat-square
+[contributors-url]: https://github.com/lhl77/cloud-mail-smtp/graphs/contributors
+[forks-shield]: https://img.shields.io/github/forks/lhl77/cloud-mail-smtp.svg?style=flat-square
+[forks-url]: https://github.com/lhl77/cloud-mail-smtp/network/members
+[stars-shield]: https://img.shields.io/github/stars/lhl77/cloud-mail-smtp.svg?style=flat-square
+[stars-url]: https://github.com/lhl77/cloud-mail-smtp/stargazers
+[issues-shield]: https://img.shields.io/github/issues/lhl77/cloud-mail-smtp.svg?style=flat-square
+[issues-url]: https://github.com/lhl77/cloud-mail-smtp/issues
+[license-shield]: https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square
+[license-url]: https://github.com/lhl77/cloud-mail-smtp#版权说明
+[release-shield]: https://img.shields.io/github/v/release/lhl77/cloud-mail-smtp.svg?style=flat-square
+[release-url]: https://github.com/lhl77/cloud-mail-smtp/releases
