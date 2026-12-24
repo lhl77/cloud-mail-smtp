@@ -63,6 +63,23 @@ cargo build --release
 # 产物：target/release/cloud-mail-smtp（单文件二进制，可拷到任意 Linux 机器运行）
 ```
 
+#### 已构建产物（`dist/`）
+
+仓库里已经构建好两份可直接运行的二进制（`dist/` 不入 git，可用 `scripts/build-dist.sh` 重新生成）：
+
+| 文件 | 适用环境 |
+| --- | --- |
+| `cloud-mail-smtp-v<版本>-x86_64-linux-gnu` | 常规 Linux（需 glibc ≥ 2.34：Debian 12 / Ubuntu 22.04+ / RHEL 9+） |
+| `cloud-mail-smtp-v<版本>-x86_64-linux-musl` | 静态链接（static-pie），任意 x86_64 Linux 直接运行（含 Alpine） |
+| `SHA256SUMS` | 两份文件的 SHA-256 校验和 |
+
+```bash
+./scripts/build-dist.sh   # 重新构建（检测到 podman/docker 时一并产出静态版本）
+chmod +x dist/cloud-mail-smtp-* && ./dist/cloud-mail-smtp-v0.1.0-x86_64-linux-musl
+```
+
+> 如需入库分发可执行文件：`git add -f dist` 即可（默认被 `.gitignore` 忽略）。
+
 交叉编译示例（在 x86_64 机器上编 aarch64，用于树莓派 / ARM VPS）：
 
 ```bash

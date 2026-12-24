@@ -1,4 +1,6 @@
 /target
+# 构建产物（可用 scripts/build-dist.sh 重新生成）
+/dist
 # 本地状态文件
 *-state.json
 cloud-mail-smtp-state.json

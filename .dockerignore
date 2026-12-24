@@ -1,5 +1,6 @@
 target
 .git
+dist
 *.md
 config.env
 *-state.json
