@@ -15,6 +15,7 @@ mod store;
 mod util;
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,7 +34,112 @@ enum Kind {
     Smtp,
 }
 
+fn print_help() {
+    println!(
+        "cloud-mail-smtp {} — cloud-mail 的 IMAP/SMTP 桥接程序\n\
+用法:\n  \
+  cloud-mail-smtp [选项] [配置文件]\n\n\
+选项:\n  \
+  -c, --config <FILE>   指定配置文件（默认自动加载当前目录下的 config.env）\n  \
+  -V, --version         显示版本\n  \
+  -h, --help            显示本帮助\n\n\
+配置通过环境变量提供，字段见 config.env.example；\
+配置文件的优先级低于已存在的环境变量。",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+/// 读取 `KEY=VALUE` 形式的环境文件，只设置尚未存在的环境变量（环境变量优先）。
+/// 支持 `#` 注释、空行、`export ` 前缀与引号包裹。
+fn load_env_file(path: &Path) -> anyhow::Result<usize> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("读取 {} 失败: {}", path.display(), e))?;
+    let mut applied = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim();
+        if val.len() >= 2 {
+            let b = val.as_bytes();
+            if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+                val = &val[1..val.len() - 1];
+            }
+        }
+        // 已存在的环境变量优先
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, val);
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
 fn main() {
+    // 命令行参数：-h/--help、-V/--version、-c/--config <FILE>、或直接传配置文件路径
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return;
+            }
+            "-V" | "--version" => {
+                println!("cloud-mail-smtp {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "-c" | "--config" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => config_arg = Some(p.clone()),
+                    None => {
+                        eprintln!("错误：--config 需要一个文件路径");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            other => {
+                if config_arg.is_none() && !other.starts_with('-') && Path::new(other).is_file() {
+                    config_arg = Some(other.to_string());
+                } else {
+                    eprintln!("未知参数: {}\n使用 --help 查看用法", other);
+                    std::process::exit(2);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 配置文件：显式指定则必须存在；否则尝试加载当前目录下的 config.env
+    let env_file: Option<PathBuf> = match config_arg {
+        Some(p) => Some(PathBuf::from(p)),
+        None => {
+            let p = PathBuf::from("config.env");
+            if p.is_file() {
+                Some(p)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(p) = &env_file {
+        if let Err(e) = load_env_file(p) {
+            eprintln!("加载配置文件失败: {:#}", e);
+            std::process::exit(1);
+        }
+    }
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -44,19 +150,23 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(e) = rt.block_on(run()) {
+    if let Err(e) = rt.block_on(run(env_file)) {
         error!("启动失败: {:#}", e);
         eprintln!("启动失败: {:#}", e);
         std::process::exit(1);
     }
 }
 
-async fn run() -> anyhow::Result<()> {
+async fn run(env_file: Option<PathBuf>) -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .init();
+
+    if let Some(p) = &env_file {
+        info!("已加载配置文件 {}", p.display());
+    }
 
     let cfg = Config::from_env().map_err(|e| anyhow::anyhow!(e))?;
 

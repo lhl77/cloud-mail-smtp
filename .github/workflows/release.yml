@@ -1,0 +1,131 @@
+name: Release
+
+# 推送 v* 标签时自动构建并发布 GitHub Release；也可手动触发（只构建不发布）
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64：musl 静态（任意发行版可用）与 gnu（较老的 glibc 基线，用 ubuntu-22.04 构建）
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            apt: musl-tools
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          # Linux arm64：树莓派 / ARM VPS（用 cross 交叉编译出静态 musl）
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+          # macOS arm64（Apple Silicon）
+          - target: aarch64-apple-darwin
+            os: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          fi
+          echo "version=${V}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: matrix.apt
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+
+      - name: Install cross
+        if: matrix.cross
+        run: cargo install cross --git https://github.com/cross-rs/cross --locked
+
+      - name: Build
+        shell: bash
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release --locked --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.version }}"
+          TARGET="${{ matrix.target }}"
+          NAME="cloud-mail-smtp-v${VERSION}-${TARGET}"
+          mkdir -p dist "stage/${NAME}"
+          cp "target/${TARGET}/release/cloud-mail-smtp" "stage/${NAME}/cloud-mail-smtp"
+          chmod +x "stage/${NAME}/cloud-mail-smtp"
+          cp config.env.example "stage/${NAME}/config.env.example"
+          # 归档内文件名统一为 cloud-mail-smtp / config.env.example，解压即用
+          tar -czf "dist/${NAME}.tar.gz" -C "stage/${NAME}" cloud-mail-smtp config.env.example
+          # 另外提供裸二进制，方便直接下载运行
+          cp "stage/${NAME}/cloud-mail-smtp" "dist/${NAME}"
+          ls -lh dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums & config template
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp config.env.example dist/config.env.example
+          cd dist
+          sha256sum cloud-mail-smtp-v* config.env.example > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*
