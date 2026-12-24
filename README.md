@@ -1,4 +1,4 @@
-# cloud-mail-smtp
+# Cloud Mail for Cloudflare 桥接
 
 用 Rust 编写的 **IMAP / SMTP 桥接程序**：让 Thunderbird、Foxmail、Apple Mail（macOS / iOS）等标准邮件客户端，
 通过常规的 IMAP + SMTP 协议使用部署在 Cloudflare Workers 上的 [cloud-mail](https://github.com/maillab/cloud-mail)。
@@ -212,8 +212,8 @@ IMAP / SMTP 的认证直接透传给 cloud-mail（`POST /api/login`）：
 
 ```text
 ┌────────────────────┐   IMAP 993 / SMTP 465·587   ┌────────────────────┐   HTTPS /api/*   ┌──────────────────────────┐
-│  邮件客户端         │ ───────────────────────────► │  cloud-mail-smtp   │ ───────────────► │  cloud-mail (CF Workers) │
-│  Thunderbird 等     │ ◄─────────────────────────── │  (本程序, 单二进制)  │ ◄─────────────── │  D1 / KV / R2            │
+│  邮件客户端         │ ───────────────────────────►│  cloud-mail-smtp  │ ───────────────► │  cloud-mail (CF Workers) │
+│  Thunderbird 等    │ ◄───────────────────────────│  (本程序, 单二进制) │ ◄─────────────── │  D1 / KV / R2            │
 └────────────────────┘                             └────────────────────┘                  └──────────────────────────┘
 ```
 
