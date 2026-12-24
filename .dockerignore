@@ -1,0 +1,5 @@
+target
+.git
+*.md
+config.env
+*-state.json

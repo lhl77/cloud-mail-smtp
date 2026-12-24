@@ -1,0 +1,10 @@
+/target
+# 本地状态文件
+*-state.json
+cloud-mail-smtp-state.json
+# 本地配置与证书
+config.env
+.env
+*.pem
+*.key
+*.crt
