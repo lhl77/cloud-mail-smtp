@@ -168,13 +168,18 @@ class Handler(BaseHTTPRequestHandler):
                     if full:
                         item["attList"] = e.get("attList", [])
                     else:
-                        # 模拟真实 emailBriefColumns（full=0）：无正文/附件/消息头字段
+                        # 模拟真实 emailBriefColumns（full=0）+ applyListText：
+                        # 无正文（text/content 都被删除）、无附件与消息头字段，只有 listText
                         item.pop("attList", None)
                         item.pop("messageId", None)
                         item.pop("inReplyTo", None)
                         item.pop("relation", None)
-                        item["content"] = None
-                        item["text"] = (e.get("text") or "")[:300]
+                        raw_text = e.get("text") or ""
+                        if not raw_text.strip():
+                            raw_text = re.sub(r"\s+", " ", e.get("content") or "").strip()
+                        item["listText"] = raw_text[:300]
+                        item.pop("content", None)
+                        item.pop("text", None)
                     out.append(item)
                 return self._json(ok({"list": out, "total": total}))
             if u.path == "/api/email/latest":

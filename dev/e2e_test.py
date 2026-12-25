@@ -8,6 +8,7 @@
 """
 import base64
 import json
+import re
 import socket
 import ssl
 import sys
@@ -174,6 +175,29 @@ def test_imap_multi():
     check(exists_count(select(c, "a8", "Sent:alias@example.com")) == 0, "Sent:alias@example.com 为 0 封")
     c.send('a9 SELECT "nope@example.com"')
     check(b"a9 NO" in c.read_until_tag("a9")[-1], "不存在的文件夹返回 NO")
+
+    # 摘要（full=0）快照被 ENVELOPE 渲染后，不能污染头/BODYSTRUCTURE/大小缓存：
+    # 否则之后补齐的完整记录仍会拿到 text/plain 的残缺渲染，客户端 header 与 body 不一致。
+    select(c, "a9a", "INBOX")
+    c.send("a9b UID FETCH 1 (ENVELOPE)")
+    check(b"ENVELOPE (" in b"\n".join(c.read_until_tag("a9b")), "摘要快照可取 ENVELOPE")
+    c.send("a9c UID FETCH 1 (RFC822.HEADER BODYSTRUCTURE RFC822.SIZE)")
+    raw9c = b"\n".join(c.read_until_tag("a9c"))
+    check(
+        b'boundary="=_cm_1_alt"' in raw9c,
+        f"完整记录的 RFC822.HEADER 仍为 multipart/alternative: {raw9c[:120]!r}",
+    )
+    check(b'"HTML"' in raw9c, "完整记录的 BODYSTRUCTURE 仍含 text/html 分区")
+    m = re.search(rb"RFC822\.SIZE (\d+)", raw9c)
+    declared = int(m.group(1)) if m else -1
+    c.send("a9d UID FETCH 1 BODY.PEEK[]")
+    raw9d = b"\n".join(c.read_until_tag("a9d"))
+    m2 = re.search(rb"BODY\[\] \{(\d+)\}", raw9d)
+    actual = int(m2.group(1)) if m2 else -2
+    check(
+        declared == actual and declared > 100,
+        f"RFC822.SIZE 与实际 BODY[] 一致: {declared} vs {actual}",
+    )
 
     # 回到聚合 INBOX，做标准 IMAP 操作
     select(c, "a10", "INBOX")

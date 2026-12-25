@@ -929,9 +929,17 @@ impl Store {
     }
 
     /// 轻量渲染（不下载附件内容）：用于 ENVELOPE / BODYSTRUCTURE / RFC822.SIZE 与头部。
+    ///
+    /// 只有**完整记录**（`!item.partial`，含 text/content）的渲染结果才能读写缓存：
+    /// 列表摘要（`full=0`）没有正文，`content` 为空，渲染出来的头部是 `text/plain`、
+    /// BODYSTRUCTURE 是单文本分区、RFC822.SIZE 偏小。若把这种残缺结果缓存下来，
+    /// 之后即使补齐了完整记录也会命中错误缓存——客户端（如 Geary）拿到的
+    /// `RFC822.HEADER` 与 `BODY[TEXT]` 不一致，HTML 邮件会整段显示成原始 MIME。
     pub async fn render_meta(self: &Arc<Self>, item: &EmailItem) -> Arc<Rendered> {
-        if let Some(r) = self.meta.lock().unwrap().get(&item.email_id).cloned() {
-            return r;
+        if !item.partial {
+            if let Some(r) = self.meta.lock().unwrap().get(&item.email_id).cloned() {
+                return r;
+            }
         }
         let metas: Vec<AttMeta> = item
             .regular_attachments()
@@ -951,19 +959,31 @@ impl Store {
             })
             .collect();
         let r = Arc::new(mime::render_meta(item, &metas, &self.cfg.bridge_domain));
-        let mut cache = self.meta.lock().unwrap();
-        if cache.len() >= 512 {
-            cache.clear();
+        if !item.partial {
+            let mut cache = self.meta.lock().unwrap();
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(item.email_id, r.clone());
         }
-        cache.insert(item.email_id, r.clone());
         r
     }
 
     /// 渲染（并缓存）整封邮件；附件会按需下载。
+    ///
+    /// 传入摘要记录（`item.partial`）时先尝试补齐完整记录；补齐失败也绝不写缓存，
+    /// 避免残缺报文（无正文/无附件）被永久固定下来。
     pub async fn render(self: &Arc<Self>, item: &EmailItem) -> Arc<Rendered> {
         if let Some(r) = self.rendered.lock().unwrap().get(&item.email_id).cloned() {
             return r;
         }
+        let full: Option<Arc<EmailItem>> = if item.partial {
+            self.full_item(item).await.ok().filter(|f| !f.partial)
+        } else {
+            None
+        };
+        let item: &EmailItem = full.as_deref().unwrap_or(item);
+        let cacheable = !item.partial;
         let mut atts: Vec<AttData> = Vec::new();
         for a in item.regular_attachments() {
             let url = self.attachment_url(&a.key).await;
@@ -992,11 +1012,13 @@ impl Store {
             }
         }
         let r = Arc::new(mime::render(item, &atts, &self.cfg.bridge_domain));
-        let mut cache = self.rendered.lock().unwrap();
-        if cache.len() >= 256 {
-            cache.clear();
+        if cacheable {
+            let mut cache = self.rendered.lock().unwrap();
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(item.email_id, r.clone());
         }
-        cache.insert(item.email_id, r.clone());
         r
     }
 
