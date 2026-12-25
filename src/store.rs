@@ -364,6 +364,13 @@ impl Store {
         }))
     }
 
+    /// 轻量探测文件夹邮件总数（只取 1 条，不建快照）。
+    /// 用于 STATUS 在快照构建失败时兜底，至少能返回 MESSAGES。
+    pub async fn probe_total(&self, key: FolderKey) -> Result<u64, ApiError> {
+        let resp = self.api.email_list(&self.query(key, 0, 1, 0)).await?;
+        Ok(resp.total)
+    }
+
     /// 刷新某个文件夹的快照。返回是否有变化（新增/删除/标志变化）。
     pub async fn refresh_mailbox(
         self: &Arc<Self>,

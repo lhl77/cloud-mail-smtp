@@ -252,6 +252,32 @@ def test_imap_multi():
     joined = b"\n".join(c.read_until_tag("a23"))
     check(b"MESSAGES 2" in joined and b"UIDNEXT 3" in joined, f"STATUS 正确: {joined[-70:]!r}")
 
+    # Geary 风格：UID FETCH 未显式请求 UID 时，响应必须隐含返回 UID（RFC 3501 §6.4.8）
+    select(c, "a23pre", "INBOX")
+    c.send("a23a UID FETCH 1:2 (ENVELOPE)")
+    joined = b"\n".join(c.read_until_tag("a23a"))
+    check(
+        b"UID 1" in joined and b"UID 2" in joined and b"ENVELOPE (" in joined,
+        f"UID FETCH 响应隐含 UID: {joined[:120]!r}",
+    )
+    c.send("a23b UID FETCH 1 BODY.PEEK[1]<0.256>")
+    joined = b"\n".join(c.read_until_tag("a23b"))
+    check(b"UID 1" in joined and b"BODY[1]<0>" in joined, "UID FETCH body 片段也带 UID")
+
+    # Geary 风格 UID SEARCH：`UID SEARCH UID <range>`
+    c.send("a23c UID SEARCH UID 1:*")
+    check(c.read_until_tag("a23c")[0] == b"* SEARCH 1 2", "UID SEARCH UID 1:* 命中 1 2")
+    c.send("a23d UID SEARCH UID 2:*")
+    check(c.read_until_tag("a23d")[0] == b"* SEARCH 2", "UID SEARCH UID 2:* 命中 2")
+
+    # 省略括号的 STATUS（少数客户端）与回显客户端给的邮箱名大小写
+    c.send('a23e STATUS "inbox" MESSAGES UNSEEN')
+    joined = b"\n".join(c.read_until_tag("a23e"))
+    check(
+        joined.startswith(b'* STATUS "inbox" (MESSAGES 2 UNSEEN 0)'),
+        f"省略括号的 STATUS 正常: {joined[:80]!r}",
+    )
+
     c.send('a24 CREATE "Drafts"')
     check(b"a24 NO" in c.read_until_tag("a24")[-1], "CREATE 被拒绝")
     c.send("a25 APPEND INBOX")

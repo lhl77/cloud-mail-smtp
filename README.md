@@ -1,6 +1,6 @@
 # Cloud Mail for Cloudflare 桥接
 
-用 Rust 编写的 **IMAP / SMTP 桥接程序**：让 Thunderbird、Foxmail、Apple Mail（macOS / iOS）等标准邮件客户端，
+用 Rust 编写的 **IMAP / SMTP 桥接程序**：让 Thunderbird、Foxmail、Apple Mail（macOS / iOS）、Geary、Evolution 等标准邮件客户端，
 通过常规的 IMAP + SMTP 协议使用部署在 Cloudflare Workers 上的 [cloud-mail](https://github.com/maillab/cloud-mail)。
 
 <!-- PROJECT SHIELDS -->

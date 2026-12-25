@@ -656,41 +656,64 @@ impl Session {
             Some(f) => f,
             None => return self.no(tag, "Mailbox does not exist").await,
         };
+        // RFC 3501 规定状态项用括号包裹 `(MESSAGES UNSEEN ...)`，但少数客户端会省略括号
+        // 直接跟项目列表（`STATUS INBOX MESSAGES`），两种写法都接受，避免返回空 `()`。
         let want: Vec<String> = match args.get(1) {
             Some(Tok::List(l)) => l
                 .iter()
                 .filter_map(|t| t.atom())
                 .map(|s| s.to_ascii_uppercase())
                 .collect(),
-            _ => Vec::new(),
+            Some(_) => args[1..]
+                .iter()
+                .filter_map(|t| t.atom())
+                .map(|s| s.to_ascii_uppercase())
+                .collect(),
+            None => Vec::new(),
         };
         // 客户端 STATUS 也是同步：先抄一下最新邮件（节流 5 秒）
         store.sync_on_demand(folder.key).await;
-        let snap = match store.ensure_snapshot(folder.key).await {
-            Ok(s) => s,
-            Err(e) => return self.no(tag, &format!("Cannot open mailbox: {}", e)).await,
-        };
-        let messages = snap.items.len();
-        let unseen = snap.items.iter().filter(|i| !store.is_seen(i)).count();
-        let uidnext = snap.items.last().map(|i| i.email_id + 1).unwrap_or(1);
+        let (messages, unseen, uidnext, uidvalidity, sizes) =
+            match store.ensure_snapshot(folder.key).await {
+                Ok(s) => (
+                    s.items.len(),
+                    s.items.iter().filter(|i| !store.is_seen(i)).count(),
+                    s.items.last().map(|i| i.email_id + 1).unwrap_or(1),
+                    s.uid_validity,
+                    s.items.iter().map(|i| i.approx_size()).sum::<u64>(),
+                ),
+                Err(e) => {
+                    // 快照抓取失败（云端瞬时故障等）时退化为一次轻量探测，
+                    // 至少返回邮件总数，而不是直接 NO 导致客户端显示不出收件箱总数。
+                    warn!("STATUS {} 快照失败（{}），改轻量探测总数", folder.name, e);
+                    match store.probe_total(folder.key).await {
+                        Ok(total) => (total as usize, 0, 1, 1, 0),
+                        Err(e2) => {
+                            return self
+                                .no(tag, &format!("Cannot open mailbox: {}", e2))
+                                .await
+                        }
+                    }
+                }
+            };
         let mut parts = Vec::new();
         for w in &want {
             match w.as_str() {
                 "MESSAGES" => parts.push(format!("MESSAGES {}", messages)),
                 "UNSEEN" => parts.push(format!("UNSEEN {}", unseen)),
                 "UIDNEXT" => parts.push(format!("UIDNEXT {}", uidnext)),
-                "UIDVALIDITY" => parts.push(format!("UIDVALIDITY {}", snap.uid_validity)),
+                "UIDVALIDITY" => parts.push(format!("UIDVALIDITY {}", uidvalidity)),
                 "RECENT" => parts.push("RECENT 0".to_string()),
-                "SIZE" => parts.push(format!(
-                    "SIZE {}",
-                    snap.items.iter().map(|i| i.approx_size()).sum::<u64>()
-                )),
+                "SIZE" => parts.push(format!("SIZE {}", sizes)),
                 _ => {}
             }
         }
+        // 回显客户端发来的邮箱名（保留大小写），严格按原字符串比对 STATUS 响应的客户端
+        // 也能识别出这是它请求的邮箱。
+        let echo = if name.is_empty() { folder.name.clone() } else { name };
         self.send(&format!(
             "* STATUS {} ({})\r\n",
-            imap_quoted(&folder.name),
+            imap_quoted(&echo),
             parts.join(" ")
         ))
         .await?;
@@ -932,6 +955,12 @@ impl Session {
             let mut out: Vec<u8> = Vec::with_capacity(512);
             out.extend_from_slice(format!("* {} FETCH (", seq).as_bytes());
             let mut first = true;
+            // RFC 3501 §6.4.8：UID FETCH 的响应必须始终隐含返回 UID 数据项，
+            // 即使客户端没有显式请求。Geary 等客户端靠它建立邮件标识，
+            // 缺失时会丢弃整批结果（表现为连上后不显示邮件）。
+            if uid_mode && !items.iter().any(|it| matches!(it, FetchItem::Uid)) {
+                push_atom(&mut out, &mut first, &format!("UID {}", uid));
+            }
             for it in &items {
                 match it {
                     FetchItem::Flags => {
